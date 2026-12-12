@@ -1,0 +1,157 @@
+import { NextResponse } from "next/server";
+import { isTaskOverdue } from "@/lib/analytics/calculations";
+import { handleApiError, requireAuthorized } from "@/lib/api/route-helpers";
+import {
+  addDaysToDateString,
+  COLOMBO_UTC_OFFSET_MS,
+  getColomboWeekdayMondayFirst,
+  toColomboDateString,
+} from "@/lib/date/colombo";
+import { getRepository } from "@/lib/db";
+
+export interface GeneratedReminder {
+  id: string;
+  kind: "overdue_task" | "pending_task" | "exam" | "timetable" | "study_session";
+  title: string;
+  detail: string;
+  severity: "urgent" | "warning" | "info";
+  href: string;
+}
+
+export async function GET() {
+  const unauth = await requireAuthorized();
+  if (unauth) return unauth;
+  try {
+    const repo = getRepository();
+    const [preferences, workspace, timetable, exams, subscriptions] =
+      await Promise.all([
+        repo.getNotificationPreferences(),
+        repo.getAcademicWorkspace(),
+        repo.listTimetable(),
+        repo.listExams(),
+        repo.listPushSubscriptions(),
+      ]);
+
+    const today = toColomboDateString();
+    const inThreeDays = addDaysToDateString(today, 3);
+    const subjMap = new Map(workspace.subjects.map((s) => [s.id, s.name]));
+    const reminders: GeneratedReminder[] = [];
+
+    if (preferences.overdueTaskNotifications) {
+      for (const task of workspace.tasks) {
+        if (isTaskOverdue(task, today)) {
+          reminders.push({
+            id: `overdue-${task.id}`,
+            kind: "overdue_task",
+            title: `Overdue: ${task.title}`,
+            detail: `${subjMap.get(task.subjectId) ?? "Subject"} · Due ${task.dueDate}`,
+            severity: "urgent",
+            href: "/tasks?filter=overdue",
+          });
+        }
+      }
+    }
+
+    if (preferences.pendingTaskReminders) {
+      for (const task of workspace.tasks) {
+        if (
+          task.status !== "completed" &&
+          task.dueDate &&
+          task.dueDate >= today &&
+          task.dueDate <= inThreeDays
+        ) {
+          reminders.push({
+            id: `pending-${task.id}`,
+            kind: "pending_task",
+            title:
+              task.dueDate === today
+                ? `Due Today: ${task.title}`
+                : `Upcoming Task: ${task.title}`,
+            detail: `${subjMap.get(task.subjectId) ?? "Subject"} · Due ${task.dueDate}`,
+            severity: task.dueDate === today ? "warning" : "info",
+            href: "/tasks",
+          });
+        }
+      }
+    }
+
+    if (preferences.examReminders) {
+      const inSevenDays = addDaysToDateString(today, 7);
+      for (const exam of exams) {
+        if (exam.examDate >= today && exam.examDate <= inSevenDays) {
+          reminders.push({
+            id: `exam-${exam.id}`,
+            kind: "exam",
+            title: `Exam Alert: ${exam.name}`,
+            detail: `${subjMap.get(exam.subjectId) ?? "Subject"} · ${exam.examDate}`,
+            severity: exam.examDate === today ? "urgent" : "warning",
+            href: "/exams",
+          });
+        }
+      }
+    }
+
+    if (preferences.timetableReminders || preferences.studySessionReminders) {
+      const todayDow = getColomboWeekdayMondayFirst(today);
+      const colomboNow = new Date(Date.now() + COLOMBO_UTC_OFFSET_MS);
+      const nowMin = colomboNow.getUTCHours() * 60 + colomboNow.getUTCMinutes();
+      const todaySlots = timetable.filter((s) => s.dayOfWeek === todayDow);
+
+      for (const slot of todaySlots) {
+        const [h, m] = slot.startTime.split(":").map(Number);
+        const slotMin = h * 60 + m;
+        const diff = slotMin - nowMin;
+        if (diff >= 0 && diff <= preferences.reminderLeadMinutes) {
+          if (slot.isStudySlot && preferences.studySessionReminders) {
+            reminders.push({
+              id: `study-${slot.id}-${today}`,
+              kind: "study_session",
+              title: `Study Session in ${diff} min: ${slot.title}`,
+              detail: `${slot.startTime}–${slot.endTime} Asia/Colombo`,
+              severity: "info",
+              href: "/timer",
+            });
+          } else if (!slot.isStudySlot && preferences.timetableReminders) {
+            reminders.push({
+              id: `tt-${slot.id}-${today}`,
+              kind: "timetable",
+              title: `Upcoming Timetable Slot: ${slot.title}`,
+              detail: `${slot.startTime}–${slot.endTime} Asia/Colombo`,
+              severity: "info",
+              href: "/timetable",
+            });
+          }
+        }
+      }
+    }
+
+    const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY?.trim() || null;
+    const vapidConfigured = Boolean(
+      vapidPublicKey && process.env.VAPID_PRIVATE_KEY?.trim()
+    );
+
+    return NextResponse.json({
+      preferences,
+      reminders,
+      subscriptionCount: subscriptions.length,
+      vapidConfigured,
+      vapidPublicKey,
+    });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: Request) {
+  const unauth = await requireAuthorized();
+  if (unauth) return unauth;
+  try {
+    const body = await req.json();
+    const updated =
+      await getRepository().updateNotificationPreferences(body);
+    return NextResponse.json(updated);
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+

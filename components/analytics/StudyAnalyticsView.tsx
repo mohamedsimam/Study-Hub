@@ -1,0 +1,332 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { BarChart3 } from "lucide-react";
+import { Card, EmptyState, PageHeader, ProgressBar } from "@/components/shared/UI";
+import { useLiveRefresh } from "@/hooks/useLiveRefresh";
+import { SUBJECTS } from "@/lib/constants/subjects";
+import { addDaysToDateString, toColomboDateString } from "@/lib/date/colombo";
+import type { DateRangeAnalyticsResult } from "@/lib/analytics/calculations";
+import type { TermSummary } from "@/types";
+
+type AnalyticsMode = "daily" | "weekly" | "monthly" | "yearly" | "custom";
+
+interface AnalyticsApiResponse {
+  mode: AnalyticsMode;
+  today: string;
+  dailyTargetHours: number;
+  current: DateRangeAnalyticsResult;
+  previous: DateRangeAnalyticsResult;
+  monthlySeries: Array<{
+    month: string;
+    totalHours: number;
+    physics: number;
+    chemistry: number;
+    combinedMaths: number;
+  }>;
+  terms: TermSummary[];
+}
+
+export function StudyAnalyticsView() {
+  const today = toColomboDateString();
+  const [mode, setMode] = useState<AnalyticsMode>("weekly");
+  const [anchor, setAnchor] = useState(today);
+  const [customStart, setCustomStart] = useState(addDaysToDateString(today, -6));
+  const [customEnd, setCustomEnd] = useState(today);
+  const [data, setData] = useState<AnalyticsApiResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const loadedKeyRef = useRef("");
+  const queryKey = `${mode}|${anchor}|${customStart}|${customEnd}`;
+
+  const load = useCallback(async () => {
+    if (loadedKeyRef.current !== queryKey) setLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        mode,
+        anchor,
+        start: customStart,
+        end: customEnd,
+      });
+      const res = await fetch(`/api/analytics?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        loadedKeyRef.current = queryKey;
+        setData((await res.json()) as AnalyticsApiResponse);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [mode, anchor, customStart, customEnd, queryKey]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useLiveRefresh(load, 20000);
+
+  const current = data?.current;
+  const previous = data?.previous;
+
+  const subjectData = current
+    ? [
+        {
+          subject: "Physics",
+          hours: current.bySubject.physics,
+          fill: SUBJECTS.physics.hex,
+        },
+        {
+          subject: "Chemistry",
+          hours: current.bySubject.chemistry,
+          fill: SUBJECTS.chemistry.hex,
+        },
+        {
+          subject: "Combined Maths",
+          hours: current.bySubject["combined-mathematics"],
+          fill: SUBJECTS["combined-mathematics"].hex,
+        },
+      ]
+    : [];
+
+  const categoryData = current
+    ? [
+        { category: "Theory", hours: current.byCategory.theory },
+        { category: "MCQ", hours: current.byCategory.mcq },
+        { category: "Structure", hours: current.byCategory.structure },
+        { category: "Essay", hours: current.byCategory.essay },
+      ]
+    : [];
+
+  const deltaHours =
+    current && previous
+      ? Number((current.totalHours - previous.totalHours).toFixed(2))
+      : 0;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Study Analytics"
+        subtitle="100% computed from stored study sessions and daily tracker entries (midnight split in Asia/Colombo)."
+      />
+
+      {/* Mode Selector & Range Controls */}
+      <Card className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div className="flex flex-wrap gap-1.5">
+          {(["daily", "weekly", "monthly", "yearly", "custom"] as AnalyticsMode[]).map(
+            (m) => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`rounded-xl px-3.5 py-1.5 text-xs font-medium capitalize transition-colors ${
+                  mode === m
+                    ? "bg-blue-600 text-white"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {m}
+              </button>
+            )
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {mode === "custom" ? (
+            <>
+              <input
+                type="date"
+                value={customStart}
+                onChange={(e) => setCustomStart(e.target.value)}
+                className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5"
+              />
+              <span className="text-[var(--text-muted)]">to</span>
+              <input
+                type="date"
+                value={customEnd}
+                onChange={(e) => setCustomEnd(e.target.value)}
+                className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5"
+              />
+            </>
+          ) : (
+            <input
+              type="date"
+              value={anchor}
+              onChange={(e) => e.target.value && setAnchor(e.target.value)}
+              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5"
+            />
+          )}
+        </div>
+      </Card>
+
+      {loading && !data ? (
+        <Card>
+          <p className="text-sm text-[var(--text-secondary)] py-8 text-center">
+            Calculating analytics...
+          </p>
+        </Card>
+      ) : current ? (
+        <>
+          {/* Summary KPIs */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <Card>
+              <div className="text-xs text-[var(--text-secondary)]">
+                Total Study Hours ({current.startDate} → {current.endDate})
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-400">
+                {current.totalHours} hrs
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                vs previous period: {deltaHours >= 0 ? `+${deltaHours}` : deltaHours} hrs
+              </div>
+            </Card>
+
+            <Card>
+              <div className="text-xs text-[var(--text-secondary)]">
+                Daily Average ({current.dayCount} days)
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums">
+                {current.averageDailyHours} hrs
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Active study days: {current.activeDaysCount}/{current.dayCount}
+              </div>
+            </Card>
+
+            <Card>
+              <div className="text-xs text-[var(--text-secondary)]">
+                Period Target Completion
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-emerald-400">
+                {data.dailyTargetHours > 0
+                  ? Math.min(
+                      100,
+                      Math.round(
+                        (current.totalHours /
+                          (data.dailyTargetHours * current.dayCount)) *
+                          100
+                      )
+                    )
+                  : 0}
+                %
+              </div>
+              <div className="mt-2">
+                <ProgressBar
+                  value={
+                    data.dailyTargetHours > 0
+                      ? (current.totalHours /
+                          (data.dailyTargetHours * current.dayCount)) *
+                        100
+                      : 0
+                  }
+                  colorHex="#10b981"
+                />
+              </div>
+            </Card>
+
+            <Card>
+              <div className="text-xs text-[var(--text-secondary)]">
+                Recorded Sessions
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums">
+                {current.sessionCount}
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Consistency:{" "}
+                {Math.round((current.activeDaysCount / current.dayCount) * 100)}%
+              </div>
+            </Card>
+          </div>
+
+          {/* Trend Charts */}
+          {current.totalHours === 0 ? (
+            <EmptyState
+              icon={<BarChart3 className="h-5 w-5" />}
+              title="No study data in this date range"
+              description="Record sessions in Study Timer or enter study hours in Daily Tracker to see real charts here."
+            />
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card>
+                <h2 className="text-sm font-semibold mb-4">
+                  {mode === "yearly"
+                    ? "Month-by-Month Study Hours"
+                    : "Daily Study Trend (Hours by Subject)"}
+                </h2>
+                <div className="h-72 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    {mode === "yearly" ? (
+                      <BarChart data={data.monthlySeries}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                        <XAxis dataKey="month" stroke="#94a3b8" fontSize={11} />
+                        <YAxis stroke="#94a3b8" fontSize={11} />
+                        <Tooltip />
+                        <Legend />
+                        <Bar dataKey="physics" name="Physics" stackId="a" fill={SUBJECTS.physics.hex} />
+                        <Bar dataKey="chemistry" name="Chemistry" stackId="a" fill={SUBJECTS.chemistry.hex} />
+                        <Bar dataKey="combinedMaths" name="Combined Maths" stackId="a" fill={SUBJECTS["combined-mathematics"].hex} />
+                      </BarChart>
+                    ) : (
+                      <LineChart data={current.dailySeries}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                        <XAxis dataKey="label" stroke="#94a3b8" fontSize={11} />
+                        <YAxis stroke="#94a3b8" fontSize={11} />
+                        <Tooltip />
+                        <Legend />
+                        <Line type="monotone" dataKey="totalHours" name="Total" stroke="#f8fafc" strokeWidth={2} dot={false} />
+                        <Line type="monotone" dataKey="physics" name="Physics" stroke={SUBJECTS.physics.hex} strokeWidth={2} />
+                        <Line type="monotone" dataKey="chemistry" name="Chemistry" stroke={SUBJECTS.chemistry.hex} strokeWidth={2} />
+                        <Line type="monotone" dataKey="combinedMaths" name="Combined Maths" stroke={SUBJECTS["combined-mathematics"].hex} strokeWidth={2} />
+                      </LineChart>
+                    )}
+                  </ResponsiveContainer>
+                </div>
+              </Card>
+
+              <Card>
+                <h2 className="text-sm font-semibold mb-4">
+                  Subject & Category Breakdown (Hours)
+                </h2>
+                <div className="grid grid-cols-1 gap-4">
+                  <div className="h-36 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={subjectData} layout="vertical">
+                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                        <XAxis type="number" stroke="#94a3b8" fontSize={11} />
+                        <YAxis dataKey="subject" type="category" width={110} stroke="#94a3b8" fontSize={11} />
+                        <Tooltip />
+                        <Bar dataKey="hours" name="Hours" radius={[0, 6, 6, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="h-32 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={categoryData}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                        <XAxis dataKey="category" stroke="#94a3b8" fontSize={11} />
+                        <YAxis stroke="#94a3b8" fontSize={11} />
+                        <Tooltip />
+                        <Bar dataKey="hours" name="Hours" fill="#3b82f6" radius={[6, 6, 0, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              </Card>
+            </div>
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+

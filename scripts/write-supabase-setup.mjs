@@ -1,0 +1,88 @@
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+
+const root = process.cwd();
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+const publishable = process.env.SUPABASE_PUBLISHABLE_KEY?.trim();
+if (!url || !publishable) {
+  console.error("Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY");
+  process.exit(1);
+}
+
+const gate = crypto.randomBytes(24).toString("hex");
+const schema = fs.readFileSync(
+  path.join(root, "supabase", "migrations", "001_initial_schema.sql"),
+  "utf8"
+);
+
+const access = `
+-- Private gate so the publishable key alone cannot read or write these tables.
+CREATE SCHEMA IF NOT EXISTS study_hub_private;
+
+CREATE TABLE IF NOT EXISTS study_hub_private.access_gate (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  token TEXT NOT NULL
+);
+
+INSERT INTO study_hub_private.access_gate (id, token)
+VALUES (1, '${gate}')
+ON CONFLICT (id) DO UPDATE SET token = EXCLUDED.token;
+
+REVOKE ALL ON SCHEMA study_hub_private FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE study_hub_private.access_gate FROM PUBLIC, anon, authenticated;
+GRANT USAGE ON SCHEMA study_hub_private TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION study_hub_private.request_allowed()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = study_hub_private
+AS $$
+  SELECT coalesce(
+    nullif(current_setting('request.headers', true), '')::json->>'x-study-hub-gate',
+    ''
+  ) = (SELECT token FROM study_hub_private.access_gate WHERE id = 1);
+$$;
+
+REVOKE ALL ON FUNCTION study_hub_private.request_allowed() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION study_hub_private.request_allowed() TO anon, authenticated;
+
+DO $$
+DECLARE
+  tbl TEXT;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'academic_years', 'subjects', 'terms', 'term_subjects',
+    'chapter_practice_categories', 'chapters', 'tasks',
+    'timetable_sessions', 'study_sessions', 'daily_records',
+    'daily_activity_entries', 'daily_study_entries', 'sleep_records',
+    'exams', 'exam_results', 'notification_preferences',
+    'push_subscriptions', 'user_settings'
+  ]
+  LOOP
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO anon, authenticated;', tbl);
+    EXECUTE format('DROP POLICY IF EXISTS study_hub_server_access ON %I;', tbl);
+    EXECUTE format(
+      'CREATE POLICY study_hub_server_access ON %I FOR ALL TO anon, authenticated USING (study_hub_private.request_allowed()) WITH CHECK (study_hub_private.request_allowed());',
+      tbl
+    );
+  END LOOP;
+END $$;
+`;
+
+fs.mkdirSync(path.join(root, "data"), { recursive: true });
+fs.writeFileSync(
+  path.join(root, "data", "supabase-setup.sql"),
+  `${schema}\n${access}`,
+  "utf8"
+);
+
+const env = `# STUDY HUB local secrets. This file is gitignored.
+NEXT_PUBLIC_SUPABASE_URL=${url}
+SUPABASE_PUBLISHABLE_KEY=${publishable}
+STUDY_HUB_DB_GATE=${gate}
+`;
+fs.writeFileSync(path.join(root, ".env.local"), env, "utf8");
+console.log("wrote .env.local and data/supabase-setup.sql");
