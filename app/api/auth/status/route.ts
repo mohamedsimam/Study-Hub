@@ -12,13 +12,20 @@ import {
   verifyAccessPin,
 } from "@/lib/auth/single-user";
 import { getRepository } from "@/lib/db";
+import {
+  getMissingDatabaseMessage,
+  isReadOnlyServerlessRuntime,
+  isSupabaseConfigured,
+} from "@/lib/supabase/server";
 
 export async function GET() {
   const pinEnabled = isPinProtectionEnabled();
   const authorized = await isAuthorizedRequest();
+  const supabaseConfigured = isSupabaseConfigured();
+  const databaseReady = supabaseConfigured || !isReadOnlyServerlessRuntime();
   let profile = null;
 
-  if (authorized) {
+  if (authorized && databaseReady) {
     try {
       const session = await getSessionFromCookies();
       if (session) {
@@ -34,6 +41,13 @@ export async function GET() {
     authorized,
     authenticated: Boolean(profile),
     profile,
+    databaseReady,
+    databaseMode: supabaseConfigured
+      ? "supabase"
+      : databaseReady
+        ? "local"
+        : "unconfigured",
+    databaseHint: databaseReady ? null : getMissingDatabaseMessage(),
   });
 }
 

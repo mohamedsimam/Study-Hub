@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Lock, LogIn, Mail, UserPlus } from "lucide-react";
+import { AlertTriangle, Lock, LogIn, Mail, UserPlus } from "lucide-react";
 import { notifyAuthChange } from "@/components/layout/AppShell";
 import { Card } from "@/components/shared/UI";
 
@@ -12,7 +12,23 @@ export function LoginView() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [dbHint, setDbHint] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { databaseReady?: boolean; databaseHint?: string | null } | null) => {
+        if (active && data && data.databaseReady === false && data.databaseHint) {
+          setDbHint(data.databaseHint);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,6 +64,13 @@ export function LoginView() {
           Access your personal timetable, daily tracker, chapters, tasks, and exam records.
         </p>
       </div>
+
+      {dbHint && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-500" />
+          <span>{dbHint}</span>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400">

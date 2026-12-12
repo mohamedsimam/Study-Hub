@@ -17,6 +17,10 @@ import {
   PRELOADED_TIMETABLE,
 } from "@/lib/constants/defaults";
 import { DEFAULT_TIMEZONE, toColomboDateString } from "@/lib/date/colombo";
+import {
+  getMissingDatabaseMessage,
+  isReadOnlyServerlessRuntime,
+} from "@/lib/supabase/server";
 import type { AcademicWorkspaceData, StudyHubRepository } from "@/lib/db/repository";
 import type {
   ChapterLearningStatus,
@@ -95,7 +99,32 @@ interface LocalDatabaseState {
 function resolveDataFile(): string {
   const override = process.env.STUDY_HUB_DATA_FILE?.trim();
   if (override) return path.resolve(override);
+  if (isReadOnlyServerlessRuntime()) {
+    throw new Error(getMissingDatabaseMessage());
+  }
   return path.join(process.cwd(), "data", "study-hub-local.json");
+}
+
+async function ensureLocalDataDir(filePath: string): Promise<void> {
+  try {
+    await fs.mkdir(/*turbopackIgnore: true*/ path.dirname(filePath), {
+      recursive: true,
+    });
+  } catch (err: unknown) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: string }).code)
+        : "";
+    if (
+      isReadOnlyServerlessRuntime() ||
+      code === "EROFS" ||
+      code === "EACCES" ||
+      code === "ENOENT"
+    ) {
+      throw new Error(getMissingDatabaseMessage());
+    }
+    throw err;
+  }
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -290,13 +319,18 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
 
 async function readState(): Promise<LocalDatabaseState> {
   const dataFile = resolveDataFile();
-  await fs.mkdir(/*turbopackIgnore: true*/ path.dirname(dataFile), {
-    recursive: true,
-  });
+  await ensureLocalDataDir(dataFile);
   try {
     const raw = await fs.readFile(/*turbopackIgnore: true*/ dataFile, "utf8");
     return normalizeState(JSON.parse(raw) as Partial<LocalDatabaseState>);
-  } catch {
+  } catch (err: unknown) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: string }).code)
+        : "";
+    if (code && code !== "ENOENT") {
+      throw err;
+    }
     const initial = createEmptyState();
     await fs.writeFile(
       /*turbopackIgnore: true*/ dataFile,
@@ -314,9 +348,7 @@ async function mutateState<T>(
     const state = await readState();
     const result = await fn(state);
     const dataFile = resolveDataFile();
-    await fs.mkdir(/*turbopackIgnore: true*/ path.dirname(dataFile), {
-      recursive: true,
-    });
+    await ensureLocalDataDir(dataFile);
     await fs.writeFile(
       /*turbopackIgnore: true*/ dataFile,
       JSON.stringify(state, null, 2),

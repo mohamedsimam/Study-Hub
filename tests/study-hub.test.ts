@@ -129,6 +129,28 @@ describe("Timetable Slot Detection (Including Overnight Slot)", () => {
     });
     expect(currentSlot?.title).toBe("Night Study");
   });
+
+  it("reports a clear Supabase setup message instead of failing with mkdir /var/task/data on Netlify", async () => {
+    const repo = new LocalStudyHubRepository();
+    const prevDataFile = process.env.STUDY_HUB_DATA_FILE;
+    const prevNetlify = process.env.NETLIFY;
+    delete process.env.STUDY_HUB_DATA_FILE;
+    process.env.NETLIFY = "true";
+    try {
+      await expect(
+        repo.authenticateProfile("missing@example.com", "password123")
+      ).rejects.toThrow(/Supabase database environment variables/i);
+    } finally {
+      if (prevDataFile !== undefined) {
+        process.env.STUDY_HUB_DATA_FILE = prevDataFile;
+      }
+      if (prevNetlify === undefined) {
+        delete process.env.NETLIFY;
+      } else {
+        process.env.NETLIFY = prevNetlify;
+      }
+    }
+  });
 });
 
 describe("LocalRepository Multi-Profile Auth & End-to-End Integration", () => {
