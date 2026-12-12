@@ -58,11 +58,19 @@ export function TaskManagerView() {
   const [termFilter, setTermFilter] = useState("all");
   const [modalTask, setModalTask] = useState<Partial<TaskRecord> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/tasks", { cache: "no-store" });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/tasks", { cache: "no-store" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to load tasks.");
+      }
       setData((await res.json()) as TasksApiResponse);
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load tasks.");
     }
   }, []);
 
@@ -231,6 +239,12 @@ export function TaskManagerView() {
           </button>
         }
       />
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
 
       {/* Filters */}
       <Card className="space-y-3">

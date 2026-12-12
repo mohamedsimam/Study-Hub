@@ -142,22 +142,26 @@ async function ensureSeeded(): Promise<void> {
         .select("id, term_number")
         .order("term_number", { ascending: true });
 
-      // 4. Term Subjects + Default Practice Categories
-      const { data: existingTs } = await db
-        .from("term_subjects")
-        .select("id, term_id, subject_id");
-      if ((!existingTs || existingTs.length === 0) && terms && subjects) {
+      // 4. Term Subjects + Default Practice Categories (idempotent upsert)
+      if (terms && subjects) {
         const toInsert: Array<{ term_id: string; subject_id: string }> = [];
         for (const t of terms) {
           for (const s of subjects) {
             toInsert.push({ term_id: t.id, subject_id: s.id });
           }
         }
-        const { data: insertedTs, error: tsErr } = await db
+        const { error: tsErr } = await db
           .from("term_subjects")
-          .insert(toInsert)
-          .select("id, subject_id");
+          .upsert(toInsert, {
+            onConflict: "term_id,subject_id",
+            ignoreDuplicates: true,
+          });
         if (tsErr) throw new Error(tsErr.message);
+
+        const { data: allTs, error: fetchTsErr } = await db
+          .from("term_subjects")
+          .select("id, subject_id");
+        if (fetchTsErr) throw new Error(fetchTsErr.message);
 
         const subjectSlugById = new Map(
           subjects.map((s) => [s.id as string, s.slug as string])
@@ -169,7 +173,7 @@ async function ensureSeeded(): Promise<void> {
           slug: string;
           sort_order: number;
         }> = [];
-        for (const ts of insertedTs ?? []) {
+        for (const ts of allTs ?? []) {
           const slug = subjectSlugById.get(ts.subject_id);
           const sectionKeys: SectionKey[] =
             slug === "combined-mathematics"
@@ -190,7 +194,10 @@ async function ensureSeeded(): Promise<void> {
         if (catInserts.length > 0) {
           const { error: catErr } = await db
             .from("chapter_practice_categories")
-            .insert(catInserts);
+            .upsert(catInserts, {
+              onConflict: "term_subject_id,section_key,slug",
+              ignoreDuplicates: true,
+            });
           if (catErr) throw new Error(catErr.message);
         }
       }

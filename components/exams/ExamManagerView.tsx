@@ -32,23 +32,40 @@ export function ExamManagerView() {
     notes: string;
   } | null>(null);
   const [formError, setFormError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
   const handledQueryRef = useRef(false);
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/exams", { cache: "no-store" });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/exams", { cache: "no-store" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to load examinations.");
+      }
       setData((await res.json()) as ExamsApiResponse);
+      setLoadError("");
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to load examinations."
+      );
     }
   }, []);
 
   useEffect(() => {
     let active = true;
     fetch("/api/exams", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: ExamsApiResponse | null) => {
-        if (!active || !json) return;
+      .then(async (res) => {
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || "Failed to load examinations.");
+        }
+        return (await res.json()) as ExamsApiResponse;
+      })
+      .then((json) => {
+        if (!active) return;
         setData(json);
+        setLoadError("");
         if (!handledQueryRef.current) {
           const params = new URLSearchParams(window.location.search);
           if (params.get("new") === "1") {
@@ -66,7 +83,13 @@ export function ExamManagerView() {
           }
         }
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        if (active) {
+          setLoadError(
+            err instanceof Error ? err.message : "Failed to load examinations."
+          );
+        }
+      });
     return () => {
       active = false;
     };
@@ -186,6 +209,12 @@ export function ExamManagerView() {
           </button>
         }
       />
+
+      {loadError && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-300">
+          {loadError}
+        </div>
+      )}
 
       {(data?.exams ?? []).length === 0 ? (
         <EmptyState

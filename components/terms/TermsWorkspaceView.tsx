@@ -54,6 +54,8 @@ export function TermsWorkspaceView() {
   const [workspace, setWorkspace] = useState<AcademicWorkspaceData | null>(
     null
   );
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   // Null = Term Directory view; UUID = Opened inside that specific Term
   const [openedTermId, setOpenedTermId] = useState<string | null>(null);
   const [selectedSubjectSlug, setSelectedSubjectSlug] =
@@ -83,10 +85,15 @@ export function TermsWorkspaceView() {
   const [termTaskSubjectFilter, setTermTaskSubjectFilter] = useState("all");
 
   const loadWorkspace = useCallback(async () => {
-    const res = await fetch("/api/academics", { cache: "no-store" });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/academics", { cache: "no-store" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to load academic terms.");
+      }
       const json = (await res.json()) as AcademicWorkspaceData;
       setWorkspace(json);
+      setError("");
 
       // If user navigated via /terms?term=1, open that Term immediately
       const params = new URLSearchParams(window.location.search);
@@ -100,6 +107,12 @@ export function TermsWorkspaceView() {
           window.history.replaceState({}, "", "/terms");
         }
       }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load academic terms."
+      );
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -410,8 +423,54 @@ export function TermsWorkspaceView() {
         }
       />
 
+      {error && (
+        <Card className="border-rose-500/40 bg-rose-500/10 space-y-3">
+          <div className="text-sm font-semibold text-rose-300">
+            Could not load Academic Terms from database
+          </div>
+          <p className="text-xs text-rose-200/90">{error}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadWorkspace();
+            }}
+            className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
+          >
+            Retry
+          </button>
+        </Card>
+      )}
+
+      {loading && !workspace && !error && (
+        <Card>
+          <p className="py-10 text-center text-sm text-[var(--text-secondary)]">
+            Loading the six academic terms...
+          </p>
+        </Card>
+      )}
+
       {/* Directory View: 6 Term Cards */}
-      {!activeTerm && (
+      {!activeTerm && !loading && !error && termSummaries.length === 0 && (
+        <EmptyState
+          title="No academic terms returned"
+          description="Verify your database setup and click Retry to seed Term 1 through Term 6."
+          action={
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void loadWorkspace();
+              }}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
+            >
+              Retry
+            </button>
+          }
+        />
+      )}
+
+      {!activeTerm && termSummaries.length > 0 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {termSummaries.map((term) => {
             const rawTerm = workspace?.terms.find((t) => t.id === term.id);
@@ -502,7 +561,7 @@ export function TermsWorkspaceView() {
       )}
 
       {/* Opened Term Workspace */}
-      {activeTerm && activeTermSubject && activeTermSummary && (
+      {activeTerm && activeTermSummary && (
         <div className="space-y-6">
           {/* Term Summary Header Strip */}
           <Card className="grid grid-cols-2 sm:grid-cols-5 gap-4 items-center">

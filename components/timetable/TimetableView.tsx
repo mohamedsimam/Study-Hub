@@ -54,11 +54,21 @@ export function TimetableView() {
   const [editingSlot, setEditingSlot] =
     useState<Partial<TimetableSessionRecord> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/timetable", { cache: "no-store" });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/timetable", { cache: "no-store" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to load timetable.");
+      }
       setData((await res.json()) as TimetableApiResponse);
+      setError("");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load timetable."
+      );
     }
   }, []);
 
@@ -168,6 +178,12 @@ export function TimetableView() {
           </div>
         }
       />
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
 
       {/* Day Filter Tabs */}
       <div className="flex flex-wrap gap-1.5">
