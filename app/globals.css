@@ -1,31 +1,47 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where([data-theme="dark"], .dark, [data-theme="dark"] *, .dark *));
+
 :root,
-html[data-theme="dark"] {
+html[data-theme="dark"],
+html.dark {
   --bg-app: #0a0f1a;
   --bg-surface: #101726;
   --bg-elevated: #151e30;
   --bg-muted: #1e293b;
+  --bg-header: rgba(16, 23, 38, 0.96);
+  --bg-mobile-nav: rgba(16, 23, 38, 0.98);
   --border-subtle: rgba(148, 163, 184, 0.16);
   --border-strong: rgba(148, 163, 184, 0.28);
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
+  --text-accent: #60a5fa;
+  --text-success: #34d399;
+  --text-warning: #fbbf24;
+  --text-danger: #fb7185;
   --accent-primary: #2563eb;
   --accent-primary-hover: #1d4ed8;
   color-scheme: dark;
 }
 
-html[data-theme="light"] {
+html[data-theme="light"],
+html.light {
   --bg-app: #f8fafc;
   --bg-surface: #ffffff;
   --bg-elevated: #f1f5f9;
   --bg-muted: #e2e8f0;
-  --border-subtle: rgba(15, 23, 42, 0.11);
-  --border-strong: rgba(15, 23, 42, 0.22);
+  --bg-header: rgba(255, 255, 255, 0.97);
+  --bg-mobile-nav: rgba(255, 255, 255, 0.98);
+  --border-subtle: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.24);
   --text-primary: #0f172a;
   --text-secondary: #475569;
   --text-muted: #64748b;
+  --text-accent: #1d4ed8;
+  --text-success: #047857;
+  --text-warning: #b45309;
+  --text-danger: #be123c;
   --accent-primary: #1d4ed8;
   --accent-primary-hover: #1e40af;
   color-scheme: light;
@@ -38,11 +54,19 @@ html[data-theme="light"] {
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
+html,
 body {
-  background: var(--bg-app);
+  background-color: var(--bg-app);
   color: var(--text-primary);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   transition: background-color 0.2s ease, color 0.2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+input,
+select,
+textarea {
+  color: var(--text-primary);
 }
 
 .tabular-nums {

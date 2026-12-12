@@ -54,8 +54,8 @@ export function PageHeader({
 }) {
   return (
     <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+      <div className="min-w-0">
+        <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
           {title}
         </h1>
         {subtitle && (
@@ -131,11 +131,11 @@ export function TermStatusBadge({ status }: { status: TermStatus }) {
     },
     active: {
       label: "Active",
-      cls: "border-blue-500/30 bg-blue-500/15 text-blue-400",
+      cls: "border-blue-500/30 bg-blue-500/15 text-blue-700 dark:text-blue-400",
     },
     completed: {
       label: "Completed",
-      cls: "border-emerald-500/30 bg-emerald-500/15 text-emerald-400",
+      cls: "border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
     },
   };
   const item = config[status];
@@ -157,7 +157,7 @@ export function TaskStatusBadge({
 }) {
   if (isOverdue && status !== "completed") {
     return (
-      <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-400">
+      <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-400">
         Overdue
       </span>
     );
@@ -169,11 +169,11 @@ export function TaskStatusBadge({
     },
     in_progress: {
       label: "In Progress",
-      cls: "border-amber-500/30 bg-amber-500/15 text-amber-400",
+      cls: "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-400",
     },
     completed: {
       label: "Completed",
-      cls: "border-emerald-500/30 bg-emerald-500/15 text-emerald-400",
+      cls: "border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
     },
   };
   const item = map[status];
@@ -189,9 +189,9 @@ export function TaskStatusBadge({
 export function PriorityBadge({ priority }: { priority: TaskPriority }) {
   const map: Record<TaskPriority, string> = {
     low: "border-slate-500/25 bg-slate-500/10 text-[var(--text-secondary)]",
-    medium: "border-sky-500/25 bg-sky-500/10 text-sky-400",
-    high: "border-amber-500/30 bg-amber-500/15 text-amber-400",
-    urgent: "border-rose-500/35 bg-rose-500/15 text-rose-400",
+    medium: "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-400",
+    high: "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-400",
+    urgent: "border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-400",
   };
   return (
     <span
@@ -214,7 +214,7 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)]/40 px-6 py-10 text-center">
+    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] px-6 py-10 text-center">
       {icon && (
         <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-[var(--bg-muted)] text-[var(--text-secondary)]">
           {icon}
@@ -230,4 +230,3 @@ export function EmptyState({
     </div>
   );
 }
-

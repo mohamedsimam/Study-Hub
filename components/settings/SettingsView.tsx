@@ -1,10 +1,25 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Database, Download, Moon, Save, ShieldCheck, Sun } from "lucide-react";
+import Link from "next/link";
+import {
+  Database,
+  Download,
+  Moon,
+  Save,
+  ShieldCheck,
+  Smartphone,
+  Sun,
+  UserCircle2,
+} from "lucide-react";
 import { Card, PageHeader } from "@/components/shared/UI";
 import { useTheme } from "@/components/shared/ThemeProvider";
 import type { RoutineActivityTemplate, UserSettingsRecord } from "@/types";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
 
 interface SettingsApiResponse {
   settings: UserSettingsRecord;
@@ -19,6 +34,9 @@ export function SettingsView() {
   const [targetHours, setTargetHours] = useState("6");
   const [activities, setActivities] = useState<RoutineActivityTemplate[]>([]);
   const [savedMsg, setSavedMsg] = useState("");
+  const [installPrompt, setInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [installStatus, setInstallStatus] = useState("");
 
   const load = useCallback(async () => {
     const res = await fetch("/api/settings", { cache: "no-store" });
@@ -36,7 +54,17 @@ export function SettingsView() {
     const id = setTimeout(() => {
       void load();
     }, 0);
-    return () => clearTimeout(id);
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+
+    return () => {
+      clearTimeout(id);
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+    };
   }, [load]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -61,6 +89,21 @@ export function SettingsView() {
     }
   };
 
+  const handleInstallPhone = async () => {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const result = await installPrompt.userChoice;
+      if (result.outcome === "accepted") {
+        setInstallPrompt(null);
+        setInstallStatus("STUDY HUB is being installed on your device.");
+      }
+      return;
+    }
+    setInstallStatus(
+      "Android Chrome: Tap menu (⋮) → Add to Home screen / Install app. iPhone Safari: Tap Share (↑) → Add to Home Screen."
+    );
+  };
+
   const handleExport = async () => {
     const res = await fetch("/api/settings", { method: "POST" });
     if (!res.ok) return;
@@ -80,20 +123,30 @@ export function SettingsView() {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        subtitle="Customize theme, daily study target, Daily Tracker routine labels, and inspect database security."
+        subtitle="Customize theme, daily study target, Daily Tracker routine labels, phone installation, and profile backup."
         actions={
-          <button
-            onClick={handleExport}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium hover:bg-[var(--bg-elevated)]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export JSON Backup</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              href="/profile"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium hover:bg-[var(--bg-elevated)]"
+            >
+              <UserCircle2 className="h-3.5 w-3.5 text-blue-500" />
+              <span>Edit Profile</span>
+            </Link>
+            <button
+              type="button"
+              onClick={handleExport}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium hover:bg-[var(--bg-elevated)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Export JSON Backup</span>
+            </button>
+          </div>
         }
       />
 
       {savedMsg && (
-        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
           {savedMsg}
         </div>
       )}
@@ -114,7 +167,7 @@ export function SettingsView() {
                   onClick={() => setTheme("dark")}
                   className={`flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-medium ${
                     theme === "dark"
-                      ? "border-blue-500 bg-blue-500/15 text-blue-400"
+                      ? "border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-400"
                       : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
                   }`}
                 >
@@ -126,7 +179,7 @@ export function SettingsView() {
                   onClick={() => setTheme("light")}
                   className={`flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-medium ${
                     theme === "light"
-                      ? "border-blue-500 bg-blue-500/15 text-blue-500"
+                      ? "border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-400"
                       : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
                   }`}
                 >
@@ -151,9 +204,33 @@ export function SettingsView() {
               />
             </div>
 
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold">
+                  <Smartphone className="h-4 w-4 text-blue-500" />
+                  <span>Install App on Phone (PWA)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleInstallPhone}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-blue-700"
+                >
+                  {installPrompt ? "Install Now" : "How to Install"}
+                </button>
+              </div>
+              <p className="text-[var(--text-secondary)]">
+                Install STUDY HUB on Android Chrome or iOS Safari for full-screen mobile app access.
+              </p>
+              {installStatus && (
+                <p className="rounded-lg border border-blue-500/25 bg-blue-500/10 p-2 text-[11px] text-[var(--text-primary)]">
+                  {installStatus}
+                </p>
+              )}
+            </div>
+
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs space-y-1.5">
               <div className="flex items-center gap-2 font-semibold">
-                <Database className="h-4 w-4 text-blue-400" />
+                <Database className="h-4 w-4 text-blue-500" />
                 <span>Database & Access Model</span>
               </div>
               <div className="flex justify-between">
@@ -171,7 +248,7 @@ export function SettingsView() {
               <div className="flex justify-between">
                 <span className="text-[var(--text-secondary)]">Owner PIN Gate:</span>
                 <span className="font-semibold inline-flex items-center gap-1">
-                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
                   {data?.pinProtectionEnabled
                     ? "Enabled via STUDY_HUB_ACCESS_PIN"
                     : "Optional (Not set)"}
@@ -238,4 +315,3 @@ export function SettingsView() {
     </div>
   );
 }
-

@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { isTaskOverdue } from "@/lib/analytics/calculations";
-import { handleApiError, requireAuthorized } from "@/lib/api/route-helpers";
+import {
+  handleApiError,
+  requireAuthenticatedProfile,
+} from "@/lib/api/route-helpers";
 import {
   addDaysToDateString,
   COLOMBO_UTC_OFFSET_MS,
@@ -19,17 +22,18 @@ export interface GeneratedReminder {
 }
 
 export async function GET() {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
+    const profileId = auth.profile.id;
     const repo = getRepository();
     const [preferences, workspace, timetable, exams, subscriptions] =
       await Promise.all([
-        repo.getNotificationPreferences(),
-        repo.getAcademicWorkspace(),
-        repo.listTimetable(),
-        repo.listExams(),
-        repo.listPushSubscriptions(),
+        repo.getNotificationPreferences(profileId),
+        repo.getAcademicWorkspace(profileId),
+        repo.listTimetable(profileId),
+        repo.listExams(profileId),
+        repo.listPushSubscriptions(profileId),
       ]);
 
     const today = toColomboDateString();
@@ -143,15 +147,14 @@ export async function GET() {
 }
 
 export async function PATCH(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
     const body = await req.json();
     const updated =
-      await getRepository().updateNotificationPreferences(body);
+      await getRepository().updateNotificationPreferences(auth.profile.id, body);
     return NextResponse.json(updated);
   } catch (err) {
     return handleApiError(err);
   }
 }
-

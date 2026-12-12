@@ -12,6 +12,7 @@ import {
   TrendingUp,
   Bell,
   Settings,
+  UserCircle2,
 } from "lucide-react";
 
 export interface NavItem {
@@ -115,6 +116,14 @@ export const NAV_ITEMS: NavItem[] = [
     shortLabel: "Alerts",
     href: "/notifications",
     icon: Bell,
+    group: "system",
+  },
+  {
+    id: "profile",
+    label: "My Profile",
+    shortLabel: "Profile",
+    href: "/profile",
+    icon: UserCircle2,
     group: "system",
   },
   {

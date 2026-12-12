@@ -211,7 +211,7 @@ export function ExamManagerView() {
       />
 
       {loadError && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
           {loadError}
         </div>
       )}
@@ -332,7 +332,7 @@ export function ExamManagerView() {
             </div>
 
             {formError && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-300">
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300">
                 {formError}
               </div>
             )}

@@ -1,16 +1,40 @@
 import { NextResponse } from "next/server";
 import {
+  getSessionFromCookies,
+  SESSION_COOKIE_NAME,
+  shouldUseSecureCookie,
+} from "@/lib/auth/session";
+import {
   ACCESS_COOKIE_NAME,
   createAccessCookieValue,
   isAuthorizedRequest,
   isPinProtectionEnabled,
   verifyAccessPin,
 } from "@/lib/auth/single-user";
+import { getRepository } from "@/lib/db";
 
 export async function GET() {
   const pinEnabled = isPinProtectionEnabled();
   const authorized = await isAuthorizedRequest();
-  return NextResponse.json({ pinEnabled, authorized });
+  let profile = null;
+
+  if (authorized) {
+    try {
+      const session = await getSessionFromCookies();
+      if (session) {
+        profile = await getRepository().getProfileById(session.profileId);
+      }
+    } catch {
+      profile = null;
+    }
+  }
+
+  return NextResponse.json({
+    pinEnabled,
+    authorized,
+    authenticated: Boolean(profile),
+    profile,
+  });
 }
 
 export async function POST(req: Request) {
@@ -29,7 +53,7 @@ export async function POST(req: Request) {
   res.cookies.set(ACCESS_COOKIE_NAME, createAccessCookieValue(), {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: shouldUseSecureCookie(req),
     path: "/",
     maxAge: 60 * 60 * 24 * 30,
   });
@@ -37,8 +61,8 @@ export async function POST(req: Request) {
 }
 
 export async function DELETE() {
-  const res = NextResponse.json({ authorized: false });
+  const res = NextResponse.json({ authorized: false, authenticated: false });
   res.cookies.delete(ACCESS_COOKIE_NAME);
+  res.cookies.delete(SESSION_COOKIE_NAME);
   return res;
 }
-

@@ -1,6 +1,7 @@
 import type {
   ChapterLearningStatus,
   ChapterRecord,
+  CreateProfileInput,
   DailyRecordBundle,
   DashboardSnapshot,
   ExamRecord,
@@ -20,6 +21,8 @@ import type {
   TermSubjectRecord,
   TimetableActivityType,
   TimetableSessionRecord,
+  UpdateProfileInput,
+  UserProfile,
   UserSettingsRecord,
 } from "@/types";
 
@@ -36,11 +39,25 @@ export interface AcademicWorkspaceData {
 export interface StudyHubRepository {
   readonly mode: "supabase" | "local";
 
-  getDashboardSnapshot(): Promise<DashboardSnapshot>;
-  getAcademicWorkspace(): Promise<AcademicWorkspaceData>;
+  // Profiles & Authentication
+  signupProfile(input: CreateProfileInput): Promise<UserProfile>;
+  authenticateProfile(
+    email: string,
+    password: string
+  ): Promise<UserProfile | null>;
+  getProfileById(profileId: string): Promise<UserProfile | null>;
+  updateProfile(
+    profileId: string,
+    patch: UpdateProfileInput
+  ): Promise<UserProfile>;
+
+  // Dashboard & Academic Workspace
+  getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot>;
+  getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData>;
 
   // Terms
   updateTerm(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -53,26 +70,34 @@ export interface StudyHubRepository {
   ): Promise<TermRecord>;
 
   // Practice Categories
-  createPracticeCategory(input: {
-    termSubjectId: string;
-    sectionKey: SectionKey;
-    name: string;
-  }): Promise<PracticeCategoryRecord>;
+  createPracticeCategory(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey: SectionKey;
+      name: string;
+    }
+  ): Promise<PracticeCategoryRecord>;
   updatePracticeCategory(
+    profileId: string,
     id: string,
     patch: { name?: string; sortOrder?: number }
   ): Promise<PracticeCategoryRecord>;
-  deletePracticeCategory(id: string): Promise<void>;
+  deletePracticeCategory(profileId: string, id: string): Promise<void>;
 
   // Chapters
-  createChapter(input: {
-    termSubjectId: string;
-    sectionKey: SectionKey;
-    name: string;
-    notes?: string;
-    targetDate?: string | null;
-  }): Promise<ChapterRecord>;
+  createChapter(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey: SectionKey;
+      name: string;
+      notes?: string;
+      targetDate?: string | null;
+    }
+  ): Promise<ChapterRecord>;
   updateChapter(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -83,23 +108,27 @@ export interface StudyHubRepository {
       categoryCompletions?: Record<string, boolean>;
     }
   ): Promise<ChapterRecord>;
-  reorderChapters(orderedIds: string[]): Promise<void>;
-  deleteChapter(id: string): Promise<void>;
+  reorderChapters(profileId: string, orderedIds: string[]): Promise<void>;
+  deleteChapter(profileId: string, id: string): Promise<void>;
 
   // Tasks
-  listTasks(): Promise<TaskRecord[]>;
-  createTask(input: {
-    termId: string;
-    subjectId: string;
-    chapterId?: string | null;
-    practiceCategoryId?: string | null;
-    title: string;
-    description?: string;
-    priority?: TaskPriority;
-    dueDate?: string | null;
-    status?: TaskStatus;
-  }): Promise<TaskRecord>;
+  listTasks(profileId: string): Promise<TaskRecord[]>;
+  createTask(
+    profileId: string,
+    input: {
+      termId: string;
+      subjectId: string;
+      chapterId?: string | null;
+      practiceCategoryId?: string | null;
+      title: string;
+      description?: string;
+      priority?: TaskPriority;
+      dueDate?: string | null;
+      status?: TaskStatus;
+    }
+  ): Promise<TaskRecord>;
   updateTask(
+    profileId: string,
     id: string,
     patch: {
       termId?: string;
@@ -113,74 +142,98 @@ export interface StudyHubRepository {
       status?: TaskStatus;
     }
   ): Promise<TaskRecord>;
-  deleteTask(id: string): Promise<void>;
+  deleteTask(profileId: string, id: string): Promise<void>;
 
   // Timetable
-  listTimetable(): Promise<TimetableSessionRecord[]>;
-  createTimetableSlot(input: {
-    dayOfWeek: number;
-    title: string;
-    activityType: TimetableActivityType;
-    isStudySlot: boolean;
-    isRecurring?: boolean;
-    startTime: string;
-    endTime: string;
-    termId?: string | null;
-    subjectId?: string | null;
-    chapterId?: string | null;
-    notes?: string;
-  }): Promise<TimetableSessionRecord>;
+  listTimetable(profileId: string): Promise<TimetableSessionRecord[]>;
+  createTimetableSlot(
+    profileId: string,
+    input: {
+      dayOfWeek: number;
+      title: string;
+      activityType: TimetableActivityType;
+      isStudySlot: boolean;
+      isRecurring?: boolean;
+      startTime: string;
+      endTime: string;
+      termId?: string | null;
+      subjectId?: string | null;
+      chapterId?: string | null;
+      notes?: string;
+    }
+  ): Promise<TimetableSessionRecord>;
   updateTimetableSlot(
+    profileId: string,
     id: string,
     patch: Partial<Omit<TimetableSessionRecord, "id">>
   ): Promise<TimetableSessionRecord>;
-  deleteTimetableSlot(id: string): Promise<void>;
-  resetTimetableToDefaults(): Promise<TimetableSessionRecord[]>;
+  deleteTimetableSlot(profileId: string, id: string): Promise<void>;
+  resetTimetableToDefaults(profileId: string): Promise<TimetableSessionRecord[]>;
 
   // Daily Records & Weekly Tracker
-  getDailyRecord(date: string): Promise<DailyRecordBundle>;
-  getWeeklyRecords(dates: string[]): Promise<DailyRecordBundle[]>;
-  updateDailyActivity(input: {
-    date: string;
-    activityKey: string;
-    completed?: boolean;
-    actualTime?: string;
-    durationMinutes?: number | null;
-    notes?: string;
-  }): Promise<DailyRecordBundle>;
-  upsertDailyManualStudy(input: {
-    date: string;
-    subjectId: string;
-    category: StudyCategory;
-    durationMinutes: number;
-    notes?: string;
-  }): Promise<DailyRecordBundle>;
-  updateDailySleep(input: {
-    date: string;
-    eveningSleepMinutes?: number;
-    nightSleepMinutes?: number;
-    sleepingTime?: string;
-    notes?: string;
-  }): Promise<DailyRecordBundle>;
-  updateDailyNotes(date: string, notes: string): Promise<DailyRecordBundle>;
+  getDailyRecord(profileId: string, date: string): Promise<DailyRecordBundle>;
+  getWeeklyRecords(
+    profileId: string,
+    dates: string[]
+  ): Promise<DailyRecordBundle[]>;
+  updateDailyActivity(
+    profileId: string,
+    input: {
+      date: string;
+      activityKey: string;
+      completed?: boolean;
+      actualTime?: string;
+      durationMinutes?: number | null;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle>;
+  upsertDailyManualStudy(
+    profileId: string,
+    input: {
+      date: string;
+      subjectId: string;
+      category: StudyCategory;
+      durationMinutes: number;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle>;
+  updateDailySleep(
+    profileId: string,
+    input: {
+      date: string;
+      eveningSleepMinutes?: number;
+      nightSleepMinutes?: number;
+      sleepingTime?: string;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle>;
+  updateDailyNotes(
+    profileId: string,
+    date: string,
+    notes: string
+  ): Promise<DailyRecordBundle>;
 
   // Study Sessions (Timer & History)
-  listStudySessions(): Promise<StudySessionRecord[]>;
-  createStudySession(input: {
-    clientSessionId?: string | null;
-    termId: string;
-    subjectId: string;
-    chapterId?: string | null;
-    taskId?: string | null;
-    category: StudyCategory;
-    source: "timer" | "manual";
-    startedAt: string;
-    endedAt: string;
-    activeDurationSeconds: number;
-    pausedDurationSeconds?: number;
-    notes?: string;
-  }): Promise<StudySessionRecord>;
+  listStudySessions(profileId: string): Promise<StudySessionRecord[]>;
+  createStudySession(
+    profileId: string,
+    input: {
+      clientSessionId?: string | null;
+      termId: string;
+      subjectId: string;
+      chapterId?: string | null;
+      taskId?: string | null;
+      category: StudyCategory;
+      source: "timer" | "manual";
+      startedAt: string;
+      endedAt: string;
+      activeDurationSeconds: number;
+      pausedDurationSeconds?: number;
+      notes?: string;
+    }
+  ): Promise<StudySessionRecord>;
   updateStudySession(
+    profileId: string,
     id: string,
     patch: {
       termId?: string;
@@ -194,20 +247,24 @@ export interface StudyHubRepository {
       notes?: string;
     }
   ): Promise<StudySessionRecord>;
-  deleteStudySession(id: string): Promise<void>;
+  deleteStudySession(profileId: string, id: string): Promise<void>;
 
   // Exams
-  listExams(): Promise<ExamRecord[]>;
-  createExam(input: {
-    name: string;
-    examDate: string;
-    termId: string;
-    subjectId: string;
-    marksObtained: number;
-    totalMarks: number;
-    notes?: string;
-  }): Promise<ExamRecord>;
+  listExams(profileId: string): Promise<ExamRecord[]>;
+  createExam(
+    profileId: string,
+    input: {
+      name: string;
+      examDate: string;
+      termId: string;
+      subjectId: string;
+      marksObtained: number;
+      totalMarks: number;
+      notes?: string;
+    }
+  ): Promise<ExamRecord>;
   updateExam(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -219,30 +276,38 @@ export interface StudyHubRepository {
       notes?: string;
     }
   ): Promise<ExamRecord>;
-  deleteExam(id: string): Promise<void>;
+  deleteExam(profileId: string, id: string): Promise<void>;
 
   // Notifications & Push
-  getNotificationPreferences(): Promise<NotificationPreferencesRecord>;
+  getNotificationPreferences(
+    profileId: string
+  ): Promise<NotificationPreferencesRecord>;
   updateNotificationPreferences(
+    profileId: string,
     patch: Partial<Omit<NotificationPreferencesRecord, "id">>
   ): Promise<NotificationPreferencesRecord>;
-  listPushSubscriptions(): Promise<PushSubscriptionRecord[]>;
-  savePushSubscription(input: {
-    endpoint: string;
-    p256dh: string;
-    auth: string;
-    userAgent?: string;
-  }): Promise<PushSubscriptionRecord>;
-  deletePushSubscription(endpoint: string): Promise<void>;
+  listPushSubscriptions(profileId: string): Promise<PushSubscriptionRecord[]>;
+  savePushSubscription(
+    profileId: string,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      userAgent?: string;
+    }
+  ): Promise<PushSubscriptionRecord>;
+  deletePushSubscription(profileId: string, endpoint: string): Promise<void>;
 
   // Settings & Export
-  getUserSettings(): Promise<UserSettingsRecord>;
-  updateUserSettings(patch: {
-    theme?: "dark" | "light";
-    timezone?: string;
-    dailyStudyTargetMinutes?: number;
-    routineActivities?: RoutineActivityTemplate[];
-  }): Promise<UserSettingsRecord>;
-  exportAllData(): Promise<Record<string, unknown>>;
+  getUserSettings(profileId: string): Promise<UserSettingsRecord>;
+  updateUserSettings(
+    profileId: string,
+    patch: {
+      theme?: "dark" | "light";
+      timezone?: string;
+      dailyStudyTargetMinutes?: number;
+      routineActivities?: RoutineActivityTemplate[];
+    }
+  ): Promise<UserSettingsRecord>;
+  exportAllData(profileId: string): Promise<Record<string, unknown>>;
 }
-

@@ -22,9 +22,26 @@ import {
 import { computeElapsedActiveSeconds } from "@/lib/timer/elapsed";
 import { LocalStudyHubRepository } from "@/lib/db/local-store";
 
+async function createSampleProfile(
+  repo: LocalStudyHubRepository,
+  suffix: string
+) {
+  return repo.signupProfile({
+    email: `student.${suffix}@example.com`,
+    password: "password123",
+    fullName: `Student ${suffix}`,
+    address: "123 Galle Road, Colombo",
+    phoneNo: "0771234567",
+    zipCode: "00300",
+    school: "Royal College",
+    gender: "Male",
+    dateOfBirth: "2009-05-15",
+    nic: `2009123456${suffix}`,
+  });
+}
+
 describe("Asia/Colombo Date & Live Countdown Calculations", () => {
   it("computes exact dynamic countdown to August 1, 2028 12:00 AM Asia/Colombo", () => {
-    // 1 day, 2 hours, 3 minutes, 4 seconds before target
     const offsetMs = ((1 * 24 + 2) * 3600 + 3 * 60 + 4) * 1000;
     const sampleNow = TARGET_EXAM_TIMESTAMP_MS - offsetMs;
     const parts = getCountdownToTarget(sampleNow);
@@ -40,7 +57,6 @@ describe("Asia/Colombo Date & Live Countdown Calculations", () => {
   });
 
   it("splits midnight-crossing sessions accurately between Asia/Colombo dates", () => {
-    // 2026-12-11 23:30 Asia/Colombo -> 2026-12-12 00:30 Asia/Colombo (60 min = 3600s)
     const startMs =
       Date.UTC(2026, 11, 11, 23, 30, 0) - COLOMBO_UTC_OFFSET_MS;
     const endMs =
@@ -62,7 +78,7 @@ describe("Timer Active Duration & Pause Exclusion", () => {
       status: "running" as const,
       startedAtMs: start,
       pausedAtMs: null,
-      accumulatedPausedMs: 120_000, // 2 mins paused previously
+      accumulatedPausedMs: 120_000,
       termId: "t1",
       subjectId: "s1",
       chapterId: "",
@@ -70,7 +86,6 @@ describe("Timer Active Duration & Pause Exclusion", () => {
       category: "theory" as const,
       notes: "",
     };
-    // 10 mins total elapsed -> 8 mins active (480s), 2 mins paused (120s)
     const res = computeElapsedActiveSeconds(state, start + 600_000);
     expect(res.activeSeconds).toBe(480);
     expect(res.pausedSeconds).toBe(120);
@@ -89,14 +104,13 @@ describe("Exam Percentage Validation & Calculations", () => {
 
 describe("Timetable Slot Detection (Including Overnight Slot)", () => {
   it("detects overnight Night Study 22:00 -> 00:30 accurately", () => {
-    // Friday 2026-12-11 22:15 Asia/Colombo
     const fridayNight =
       Date.UTC(2026, 11, 11, 22, 15, 0) - COLOMBO_UTC_OFFSET_MS;
     const { currentSlot } = getCurrentAndNextTimetableSlots({
       sessions: [
         {
           id: "slot-1",
-          dayOfWeek: 4, // Friday
+          dayOfWeek: 4,
           title: "Night Study",
           activityType: "study",
           isStudySlot: true,
@@ -117,7 +131,7 @@ describe("Timetable Slot Detection (Including Overnight Slot)", () => {
   });
 });
 
-describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tasks, Analytics)", () => {
+describe("LocalRepository Multi-Profile Auth & End-to-End Integration", () => {
   const dataFile = path.join(process.cwd(), "data", "study-hub-test.json");
 
   beforeEach(async () => {
@@ -130,42 +144,80 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     await fs.rm(dataFile, { force: true });
   });
 
+  it("authenticates profiles, updates profile details, and isolates records per user", async () => {
+    const repo = new LocalStudyHubRepository();
+    const userA = await createSampleProfile(repo, "01");
+    const userB = await createSampleProfile(repo, "02");
+
+    expect(
+      await repo.authenticateProfile(userA.email, "password123")
+    ).not.toBeNull();
+    expect(await repo.authenticateProfile(userA.email, "wrongpass")).toBeNull();
+
+    const updatedA = await repo.updateProfile(userA.id, {
+      school: "Ananda College",
+      gender: "Female",
+    });
+    expect(updatedA.school).toBe("Ananda College");
+    expect(updatedA.gender).toBe("Female");
+
+    const wsA = await repo.getAcademicWorkspace(userA.id);
+    const physics = wsA.subjects.find((s) => s.slug === "physics")!;
+    const termA = wsA.terms.find((t) => t.termNumber === 1)!;
+
+    await repo.createTask(userA.id, {
+      termId: termA.id,
+      subjectId: physics.id,
+      title: "Private Task User A",
+    });
+    await repo.createExam(userA.id, {
+      name: "Physics Term Test",
+      examDate: "2026-12-10",
+      termId: termA.id,
+      subjectId: physics.id,
+      marksObtained: 88,
+      totalMarks: 100,
+    });
+
+    const tasksB = await repo.listTasks(userB.id);
+    const examsB = await repo.listExams(userB.id);
+    expect(tasksB).toHaveLength(0);
+    expect(examsB).toHaveLength(0);
+  });
+
   it("preserves independent daily records and prevents duplicate session saves", async () => {
     const repo = new LocalStudyHubRepository();
-    const ws = await repo.getAcademicWorkspace();
+    const user = await createSampleProfile(repo, "03");
+    const ws = await repo.getAcademicWorkspace(user.id);
     const physics = ws.subjects.find((s) => s.slug === "physics")!;
     const term1 = ws.terms.find((t) => t.termNumber === 1)!;
 
-    // Day 1: Dec 11
-    await repo.updateDailyActivity({
+    await repo.updateDailyActivity(user.id, {
       date: "2026-12-11",
       activityKey: "subah",
       completed: true,
     });
-    await repo.upsertDailyManualStudy({
+    await repo.upsertDailyManualStudy(user.id, {
       date: "2026-12-11",
       subjectId: physics.id,
       category: "mcq",
       durationMinutes: 90,
     });
 
-    // Day 2: Dec 12 starts fresh!
-    const dec12 = await repo.getDailyRecord("2026-12-12");
+    const dec12 = await repo.getDailyRecord(user.id, "2026-12-12");
     expect(
       dec12.activities.find((a) => a.activityKey === "subah")?.completed
     ).toBe(false);
     expect(dec12.manualStudyEntries.length).toBe(0);
 
-    // Day 1 remains intact
-    const dec11 = await repo.getDailyRecord("2026-12-11");
+    const dec11 = await repo.getDailyRecord(user.id, "2026-12-11");
     expect(
       dec11.activities.find((a) => a.activityKey === "subah")?.completed
     ).toBe(true);
     expect(dec11.manualStudyEntries[0]?.durationMinutes).toBe(90);
 
-    // Weekly average strictly divides by 7 days
     const weekDates = getWeekDatesMondayFirst("2026-12-11");
-    const weekly = await repo.getWeeklyRecords(weekDates);
+    const weekly = await repo.getWeeklyRecords(user.id, weekDates);
     const studyByDate = aggregateStudyByDate({
       sessions: [],
       manualDailyEntries: [
@@ -186,9 +238,8 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     expect(metrics.totalStudyHours).toBe(1.5);
     expect(metrics.averageStudyHoursPerDay).toBe(Number((1.5 / 7).toFixed(2)));
 
-    // Duplicate timer session prevention + automatic term activation (once)
     const clientSessionId = "unique-timer-uuid-123";
-    const s1 = await repo.createStudySession({
+    const s1 = await repo.createStudySession(user.id, {
       clientSessionId,
       termId: term1.id,
       subjectId: physics.id,
@@ -199,7 +250,7 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
       activeDurationSeconds: 3600,
       pausedDurationSeconds: 120,
     });
-    const s2 = await repo.createStudySession({
+    const s2 = await repo.createStudySession(user.id, {
       clientSessionId,
       termId: term1.id,
       subjectId: physics.id,
@@ -211,14 +262,13 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     });
     expect(s1.id).toBe(s2.id);
 
-    const wsAfter = await repo.getAcademicWorkspace();
+    const wsAfter = await repo.getAcademicWorkspace(user.id);
     const term1After = wsAfter.terms.find((t) => t.termNumber === 1)!;
     expect(term1After.status).toBe("active");
     expect(term1After.startDate).toBe(toColomboDateString());
     const originalActivatedAt = term1After.activatedAt;
 
-    // Second session does not reset original activatedAt
-    await repo.createStudySession({
+    await repo.createStudySession(user.id, {
       termId: term1.id,
       subjectId: physics.id,
       category: "mcq",
@@ -227,7 +277,7 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
       endedAt: "2026-12-12T10:30:00.000Z",
       activeDurationSeconds: 1800,
     });
-    const wsAfter2 = await repo.getAcademicWorkspace();
+    const wsAfter2 = await repo.getAcademicWorkspace(user.id);
     expect(
       wsAfter2.terms.find((t) => t.termNumber === 1)!.activatedAt
     ).toBe(originalActivatedAt);
@@ -235,15 +285,15 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
 
   it("computes real chapter/term progress (0% when empty) and overdue tasks", async () => {
     const repo = new LocalStudyHubRepository();
-    const ws = await repo.getAcademicWorkspace();
+    const user = await createSampleProfile(repo, "04");
+    const ws = await repo.getAcademicWorkspace(user.id);
     const physics = ws.subjects.find((s) => s.slug === "physics")!;
     const term1 = ws.terms.find((t) => t.termNumber === 1)!;
     const ts = ws.termSubjects.find(
       (item) => item.termId === term1.id && item.subjectId === physics.id
     )!;
 
-    // Create empty chapter -> progress must be 0%, never fake
-    const chapter = await repo.createChapter({
+    const chapter = await repo.createChapter(user.id, {
       termSubjectId: ts.id,
       sectionKey: "main",
       name: "Mechanics — Kinematics",
@@ -253,14 +303,12 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     );
     expect(calculateChapterProgress(chapter, cats, [])).toBe(0);
 
-    // Check 1 of 5 default categories -> 20%
-    const updatedCh = await repo.updateChapter(chapter.id, {
+    const updatedCh = await repo.updateChapter(user.id, chapter.id, {
       categoryCompletions: { [cats[0].id]: true },
     });
     expect(calculateChapterProgress(updatedCh, cats, [])).toBe(20);
 
-    // Create task with past due date -> automatically overdue
-    const pastTask = await repo.createTask({
+    const pastTask = await repo.createTask(user.id, {
       termId: term1.id,
       subjectId: physics.id,
       chapterId: chapter.id,
@@ -270,29 +318,28 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     expect(isTaskOverdue(pastTask, "2026-12-11")).toBe(true);
 
     const term2 = ws.terms.find((t) => t.termNumber === 2)!;
-    const parked = await repo.createTask({
+    const parked = await repo.createTask(user.id, {
       termId: term2.id,
       subjectId: physics.id,
       title: "Unread notes",
       status: "not_started",
     });
-    const beforeStart = await repo.getAcademicWorkspace();
+    const beforeStart = await repo.getAcademicWorkspace(user.id);
     expect(
       beforeStart.terms.find((t) => t.termNumber === 2)!.status
     ).toBe("not_started");
-    await repo.updateTask(parked.id, { status: "in_progress" });
-    const afterStart = await repo.getAcademicWorkspace();
+    await repo.updateTask(user.id, parked.id, { status: "in_progress" });
+    const afterStart = await repo.getAcademicWorkspace(user.id);
     const startedTerm = afterStart.terms.find((t) => t.termNumber === 2)!;
     expect(startedTerm.status).toBe("active");
     expect(startedTerm.activatedAt).toBeTruthy();
-    await repo.updateTask(parked.id, { status: "in_progress" });
-    const afterSecond = await repo.getAcademicWorkspace();
+    await repo.updateTask(user.id, parked.id, { status: "in_progress" });
+    const afterSecond = await repo.getAcademicWorkspace(user.id);
     expect(
       afterSecond.terms.find((t) => t.termNumber === 2)!.activatedAt
     ).toBe(startedTerm.activatedAt);
 
-    // Term summary reflects real tasks & chapters
-    const wsNow = await repo.getAcademicWorkspace();
+    const wsNow = await repo.getAcademicWorkspace(user.id);
     const summaries = buildTermSummaries({
       terms: wsNow.terms,
       subjects: wsNow.subjects,
@@ -308,7 +355,6 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     expect(t1Sum.overdueTasks).toBe(1);
     expect(t1Sum.progressPercent).toBeGreaterThan(0);
 
-    // Range analytics
     const studyByDate = aggregateStudyByDate({
       sessions: wsNow.studySessions,
       manualDailyEntries: [],
@@ -323,4 +369,3 @@ describe("LocalRepository End-to-End Integration (Daily Preservation, Terms, Tas
     expect(range.totalHours).toBe(0);
   });
 });
-

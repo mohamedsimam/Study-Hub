@@ -199,7 +199,7 @@ export function NotificationsView() {
       />
 
       {statusMsg && (
-        <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 text-xs text-blue-300">
+        <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 text-xs text-blue-700 dark:text-blue-300">
           {statusMsg}
         </div>
       )}
@@ -291,7 +291,7 @@ export function NotificationsView() {
             </div>
 
             {permission === "denied" && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300 flex items-start gap-2">
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
                 <BellOff className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
                   Notifications are blocked in your browser site settings. Re-enable permission in Chrome settings to receive push reminders.

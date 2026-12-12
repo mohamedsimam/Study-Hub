@@ -425,10 +425,10 @@ export function TermsWorkspaceView() {
 
       {error && (
         <Card className="border-rose-500/40 bg-rose-500/10 space-y-3">
-          <div className="text-sm font-semibold text-rose-300">
+          <div className="text-sm font-semibold text-rose-700 dark:text-rose-300">
             Could not load Academic Terms from database
           </div>
-          <p className="text-xs text-rose-200/90">{error}</p>
+          <p className="text-xs text-rose-600 dark:text-rose-200">{error}</p>
           <button
             type="button"
             onClick={() => {

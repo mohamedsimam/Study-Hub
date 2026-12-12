@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
-    statusBarStyle: "black-translucent",
+    statusBarStyle: "default",
     title: "STUDY HUB",
   },
   icons: {
@@ -27,7 +27,10 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 5,
+  viewportFit: "cover",
 };
+
+const THEME_INIT_SCRIPT = `(function(){try{var t=window.localStorage.getItem("study-hub-theme");var m=t==="light"?"light":"dark";var r=document.documentElement;r.setAttribute("data-theme",m);r.classList.remove("dark","light");r.classList.add(m);r.style.colorScheme=m;var meta=document.querySelector('meta[name="theme-color"]');if(meta){meta.setAttribute("content",m==="light"?"#f8fafc":"#0a0f1a");}}catch(e){}})();`;
 
 export default function RootLayout({
   children,
@@ -39,8 +42,12 @@ export default function RootLayout({
       lang="en"
       data-theme="dark"
       suppressHydrationWarning
-      className="h-full antialiased"
+      className="dark h-full antialiased"
     >
+      <head>
+        <meta name="color-scheme" content="dark light" />
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body className="min-h-full">
         <ThemeProvider>
           <AppShell>{children}</AppShell>

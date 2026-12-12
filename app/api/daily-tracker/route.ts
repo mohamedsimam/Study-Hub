@@ -3,15 +3,19 @@ import {
   aggregateStudyByDate,
   computeWeeklyTrackerMetrics,
 } from "@/lib/analytics/calculations";
-import { handleApiError, requireAuthorized } from "@/lib/api/route-helpers";
+import {
+  handleApiError,
+  requireAuthenticatedProfile,
+} from "@/lib/api/route-helpers";
 import { getWeekDatesMondayFirst, toColomboDateString } from "@/lib/date/colombo";
 import { getRepository } from "@/lib/db";
 import type { StudyCategory } from "@/types";
 
 export async function GET(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
+    const profileId = auth.profile.id;
     const url = new URL(req.url);
     const date = url.searchParams.get("date") || toColomboDateString();
     const weekAnchor = url.searchParams.get("weekAnchor") || date;
@@ -19,9 +23,9 @@ export async function GET(req: Request) {
 
     const repo = getRepository();
     const [daily, weekly, workspace] = await Promise.all([
-      repo.getDailyRecord(date),
-      repo.getWeeklyRecords(weekDates),
-      repo.getAcademicWorkspace(),
+      repo.getDailyRecord(profileId, date),
+      repo.getWeeklyRecords(profileId, weekDates),
+      repo.getAcademicWorkspace(profileId),
     ]);
 
     const manualEntries = weekly.flatMap((bundle) =>
@@ -59,9 +63,10 @@ export async function GET(req: Request) {
 }
 
 export async function PATCH(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
+    const profileId = auth.profile.id;
     const body = (await req.json()) as {
       type: "activity" | "manual_study" | "sleep" | "notes";
       date: string;
@@ -83,7 +88,7 @@ export async function PATCH(req: Request) {
     let updated;
     if (body.type === "activity") {
       if (!body.activityKey) throw new Error("activityKey is required.");
-      updated = await repo.updateDailyActivity({
+      updated = await repo.updateDailyActivity(profileId, {
         date,
         activityKey: body.activityKey,
         completed: body.completed,
@@ -95,7 +100,7 @@ export async function PATCH(req: Request) {
       if (!body.subjectId || !body.category) {
         throw new Error("subjectId and category are required.");
       }
-      updated = await repo.upsertDailyManualStudy({
+      updated = await repo.upsertDailyManualStudy(profileId, {
         date,
         subjectId: body.subjectId,
         category: body.category,
@@ -103,7 +108,7 @@ export async function PATCH(req: Request) {
         notes: body.notes,
       });
     } else if (body.type === "sleep") {
-      updated = await repo.updateDailySleep({
+      updated = await repo.updateDailySleep(profileId, {
         date,
         eveningSleepMinutes: body.eveningSleepMinutes,
         nightSleepMinutes: body.nightSleepMinutes,
@@ -111,7 +116,7 @@ export async function PATCH(req: Request) {
         notes: body.notes,
       });
     } else if (body.type === "notes") {
-      updated = await repo.updateDailyNotes(date, body.notes ?? "");
+      updated = await repo.updateDailyNotes(profileId, date, body.notes ?? "");
     } else {
       throw new Error("Unsupported daily tracker update type.");
     }
@@ -121,4 +126,3 @@ export async function PATCH(req: Request) {
     return handleApiError(err);
   }
 }
-

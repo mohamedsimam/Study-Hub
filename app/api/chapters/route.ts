@@ -1,13 +1,16 @@
 import { NextResponse } from "next/server";
-import { handleApiError, requireAuthorized } from "@/lib/api/route-helpers";
+import {
+  handleApiError,
+  requireAuthenticatedProfile,
+} from "@/lib/api/route-helpers";
 import { getRepository } from "@/lib/db";
 
 export async function POST(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
     const body = await req.json();
-    const created = await getRepository().createChapter(body);
+    const created = await getRepository().createChapter(auth.profile.id, body);
     return NextResponse.json(created, { status: 201 });
   } catch (err) {
     return handleApiError(err);
@@ -15,14 +18,16 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
     const body = (await req.json()) as { orderedIds?: string[] };
-    await getRepository().reorderChapters(body.orderedIds ?? []);
+    await getRepository().reorderChapters(
+      auth.profile.id,
+      body.orderedIds ?? []
+    );
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);
   }
 }
-

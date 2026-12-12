@@ -183,7 +183,7 @@ export function StudyAnalyticsView() {
               <div className="text-xs text-[var(--text-secondary)]">
                 Total Study Hours ({current.startDate} → {current.endDate})
               </div>
-              <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-400">
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
                 {current.totalHours} hrs
               </div>
               <div className="mt-1 text-[11px] text-[var(--text-muted)]">
@@ -207,7 +207,7 @@ export function StudyAnalyticsView() {
               <div className="text-xs text-[var(--text-secondary)]">
                 Period Target Completion
               </div>
-              <div className="mt-1.5 text-2xl font-bold tabular-nums text-emerald-400">
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                 {data.dailyTargetHours > 0
                   ? Math.min(
                       100,
@@ -283,7 +283,7 @@ export function StudyAnalyticsView() {
                         <YAxis stroke="#94a3b8" fontSize={11} />
                         <Tooltip />
                         <Legend />
-                        <Line type="monotone" dataKey="totalHours" name="Total" stroke="#f8fafc" strokeWidth={2} dot={false} />
+                        <Line type="monotone" dataKey="totalHours" name="Total" stroke="var(--text-primary)" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="physics" name="Physics" stroke={SUBJECTS.physics.hex} strokeWidth={2} />
                         <Line type="monotone" dataKey="chemistry" name="Chemistry" stroke={SUBJECTS.chemistry.hex} strokeWidth={2} />
                         <Line type="monotone" dataKey="combinedMaths" name="Combined Maths" stroke={SUBJECTS["combined-mathematics"].hex} strokeWidth={2} />

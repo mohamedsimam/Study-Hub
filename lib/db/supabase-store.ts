@@ -5,6 +5,7 @@ import {
   getCurrentAndNextTimetableSlots,
   isTaskOverdue,
 } from "@/lib/analytics/calculations";
+import { hashPassword, verifyPassword } from "@/lib/auth/session";
 import {
   DEFAULT_DAILY_STUDY_TARGET_MINUTES,
   DEFAULT_PRACTICE_CATEGORIES,
@@ -18,12 +19,14 @@ import { getSupabaseAdminClient } from "@/lib/supabase/server";
 import type {
   ChapterLearningStatus,
   ChapterRecord,
+  CreateProfileInput,
   DailyActivityEntryRecord,
   DailyRecordBundle,
   DailyStudyEntryRecord,
   DashboardSnapshot,
   EnrichedTask,
   ExamRecord,
+  Gender,
   NotificationPreferencesRecord,
   PracticeCategoryRecord,
   PushSubscriptionRecord,
@@ -41,6 +44,8 @@ import type {
   TermSubjectRecord,
   TimetableActivityType,
   TimetableSessionRecord,
+  UpdateProfileInput,
+  UserProfile,
   UserSettingsRecord,
 } from "@/types";
 
@@ -54,100 +59,133 @@ function slugify(input: string): string {
   );
 }
 
-let seedPromise: Promise<void> | null = null;
+function wrapSupabaseError(err: { code?: string; message: string }, context: string): Error {
+  if (err.code === "PGRST205" || /schema cache/i.test(err.message)) {
+    return new Error(
+      "Supabase tables or columns are missing/outdated. Open your Supabase SQL Editor and run data/supabase-setup.sql, then retry."
+    );
+  }
+  if (err.code === "42501" || /row-level security/i.test(err.message)) {
+    return new Error(
+      `Supabase RLS blocked ${context}. Run the updated data/supabase-setup.sql in your Supabase SQL Editor (or set SUPABASE_SERVICE_ROLE_KEY in .env.local).`
+    );
+  }
+  if (/column .*profile_id.* does not exist/i.test(err.message)) {
+    return new Error(
+      "Your Supabase schema needs Migration 002 (profiles & profile_id). Run data/supabase-setup.sql in your Supabase SQL Editor."
+    );
+  }
+  return new Error(err.message);
+}
 
-async function ensureSeeded(): Promise<void> {
-  if (!seedPromise) {
-    seedPromise = (async () => {
+async function ensureSubjectsSeeded(): Promise<SubjectRecord[]> {
+  const db = getSupabaseAdminClient();
+  const { data: existingSubjects, error: subjErr } = await db
+    .from("subjects")
+    .select("*")
+    .order("sort_order", { ascending: true });
+
+  if (subjErr) {
+    throw wrapSupabaseError(subjErr, "subjects");
+  }
+
+  if (!existingSubjects || existingSubjects.length === 0) {
+    const { error: insErr } = await db.from("subjects").upsert(
+      DEFAULT_SUBJECTS.map((s) => ({
+        slug: s.slug,
+        name: s.name,
+        color_hex: s.colorHex,
+        sort_order: s.sortOrder,
+      })),
+      { onConflict: "slug", ignoreDuplicates: true }
+    );
+    if (insErr) throw wrapSupabaseError(insErr, "subjects insert");
+
+    const { data: refetched, error: refetchErr } = await db
+      .from("subjects")
+      .select("*")
+      .order("sort_order", { ascending: true });
+    if (refetchErr) throw wrapSupabaseError(refetchErr, "subjects refetch");
+    return (refetched ?? []).map(mapSubject);
+  }
+
+  return existingSubjects.map(mapSubject);
+}
+
+const profileSeedPromises = new Map<string, Promise<void>>();
+
+async function ensureProfileWorkspaceSeeded(profileId: string): Promise<void> {
+  let pending = profileSeedPromises.get(profileId);
+  if (!pending) {
+    pending = (async () => {
       const db = getSupabaseAdminClient();
+      const subjects = await ensureSubjectsSeeded();
 
-      // 1. Academic Year
+      // 1. Academic Year for profile
       const { data: existingYears, error: yearErr } = await db
         .from("academic_years")
         .select("id")
+        .eq("profile_id", profileId)
         .limit(1);
-      if (yearErr) {
-        if (yearErr.code === "PGRST205" || /schema cache/i.test(yearErr.message)) {
-          throw new Error(
-            "Supabase is connected, but the Study Hub tables are not installed. Open the Supabase SQL editor and run data/supabase-setup.sql, then restart the app."
-          );
-        }
-        throw new Error(yearErr.message);
-      }
+      if (yearErr) throw wrapSupabaseError(yearErr, "academic_years");
 
       let academicYearId = existingYears?.[0]?.id as string | undefined;
       if (!academicYearId) {
         const { data: insertedYear, error: insYearErr } = await db
           .from("academic_years")
           .insert({
+            profile_id: profileId,
             name: "GCE A/L 2028 Academic Cycle",
             target_exam_at: "2028-08-01T00:00:00+05:30",
             is_active: true,
           })
           .select("id")
           .single();
-        if (insYearErr) {
-          if (
-            insYearErr.code === "42501" ||
-            /row-level security/i.test(insYearErr.message)
-          ) {
-            throw new Error(
-              "Supabase RLS blocked the insert on academic_years. Either set SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in .env.local, or run data/supabase-setup.sql in your Supabase SQL Editor so the x-study-hub-gate policy is installed."
-            );
-          }
-          throw new Error(insYearErr.message);
-        }
+        if (insYearErr) throw wrapSupabaseError(insYearErr, "academic_years");
         academicYearId = insertedYear.id;
       }
 
-      // 2. Subjects
-      const { data: existingSubjects } = await db
-        .from("subjects")
-        .select("id, slug");
-      if (!existingSubjects || existingSubjects.length === 0) {
-        const { error } = await db.from("subjects").insert(
-          DEFAULT_SUBJECTS.map((s) => ({
-            slug: s.slug,
-            name: s.name,
-            color_hex: s.colorHex,
-            sort_order: s.sortOrder,
-          }))
-        );
-        if (error) throw new Error(error.message);
-      }
-
-      const { data: subjects } = await db
-        .from("subjects")
-        .select("id, slug")
-        .order("sort_order", { ascending: true });
-
-      // 3. Terms (1..6)
-      const { data: existingTerms } = await db
+      // 2. Terms (1..6) for profile
+      const { data: existingTerms, error: tErr } = await db
         .from("terms")
-        .select("id, term_number");
+        .select("id, term_number")
+        .eq("profile_id", profileId);
+      if (tErr) throw wrapSupabaseError(tErr, "terms");
+
       if (!existingTerms || existingTerms.length === 0) {
-        const { error } = await db.from("terms").insert(
+        const { error } = await db.from("terms").upsert(
           Array.from({ length: 6 }, (_, i) => ({
+            profile_id: profileId,
             academic_year_id: academicYearId,
             term_number: i + 1,
             name: `Term ${i + 1}`,
             status: "not_started",
-          }))
+          })),
+          { onConflict: "profile_id,term_number", ignoreDuplicates: true }
         );
-        if (error) throw new Error(error.message);
+        if (error) throw wrapSupabaseError(error, "terms insert");
       }
 
       const { data: terms } = await db
         .from("terms")
         .select("id, term_number")
+        .eq("profile_id", profileId)
         .order("term_number", { ascending: true });
 
-      // 4. Term Subjects + Default Practice Categories (idempotent upsert)
-      if (terms && subjects) {
-        const toInsert: Array<{ term_id: string; subject_id: string }> = [];
+      // 3. Term Subjects + Default Practice Categories for profile
+      if (terms && subjects.length > 0) {
+        const toInsert: Array<{
+          profile_id: string;
+          term_id: string;
+          subject_id: string;
+        }> = [];
         for (const t of terms) {
           for (const s of subjects) {
-            toInsert.push({ term_id: t.id, subject_id: s.id });
+            toInsert.push({
+              profile_id: profileId,
+              term_id: t.id,
+              subject_id: s.id,
+            });
           }
         }
         const { error: tsErr } = await db
@@ -156,23 +194,24 @@ async function ensureSeeded(): Promise<void> {
             onConflict: "term_id,subject_id",
             ignoreDuplicates: true,
           });
-        if (tsErr) throw new Error(tsErr.message);
+        if (tsErr) throw wrapSupabaseError(tsErr, "term_subjects");
 
         const { data: allTs, error: fetchTsErr } = await db
           .from("term_subjects")
-          .select("id, subject_id");
-        if (fetchTsErr) throw new Error(fetchTsErr.message);
+          .select("id, subject_id")
+          .eq("profile_id", profileId);
+        if (fetchTsErr) throw wrapSupabaseError(fetchTsErr, "term_subjects fetch");
 
-        const subjectSlugById = new Map(
-          subjects.map((s) => [s.id as string, s.slug as string])
-        );
+        const subjectSlugById = new Map(subjects.map((s) => [s.id, s.slug]));
         const catInserts: Array<{
+          profile_id: string;
           term_subject_id: string;
           section_key: SectionKey;
           name: string;
           slug: string;
           sort_order: number;
         }> = [];
+
         for (const ts of allTs ?? []) {
           const slug = subjectSlugById.get(ts.subject_id);
           const sectionKeys: SectionKey[] =
@@ -182,6 +221,7 @@ async function ensureSeeded(): Promise<void> {
           for (const sectionKey of sectionKeys) {
             for (const cat of DEFAULT_PRACTICE_CATEGORIES) {
               catInserts.push({
+                profile_id: profileId,
                 term_subject_id: ts.id,
                 section_key: sectionKey,
                 name: cat.name,
@@ -198,18 +238,20 @@ async function ensureSeeded(): Promise<void> {
               onConflict: "term_subject_id,section_key,slug",
               ignoreDuplicates: true,
             });
-          if (catErr) throw new Error(catErr.message);
+          if (catErr) throw wrapSupabaseError(catErr, "practice categories");
         }
       }
 
-      // 5. Preloaded Timetable
+      // 4. Preloaded Timetable for profile
       const { data: existingTt } = await db
         .from("timetable_sessions")
         .select("id")
+        .eq("profile_id", profileId)
         .limit(1);
       if (!existingTt || existingTt.length === 0) {
         const { error } = await db.from("timetable_sessions").insert(
           PRELOADED_TIMETABLE.map((slot) => ({
+            profile_id: profileId,
             day_of_week: slot.dayOfWeek,
             title: slot.title,
             activity_type: slot.activityType,
@@ -220,46 +262,74 @@ async function ensureSeeded(): Promise<void> {
             notes: "",
           }))
         );
-        if (error) throw new Error(error.message);
+        if (error) throw wrapSupabaseError(error, "timetable_sessions");
       }
 
-      // 6. User Settings
+      // 5. User Settings for profile
       const { data: existingSettings } = await db
         .from("user_settings")
         .select("id")
+        .eq("profile_id", profileId)
         .limit(1);
       if (!existingSettings || existingSettings.length === 0) {
-        const { error } = await db.from("user_settings").insert({
-          theme: "dark",
-          timezone: DEFAULT_TIMEZONE,
-          daily_study_target_minutes: DEFAULT_DAILY_STUDY_TARGET_MINUTES,
-          routine_activities: DEFAULT_ROUTINE_ACTIVITIES,
-        });
-        if (error) throw new Error(error.message);
+        const { error } = await db.from("user_settings").upsert(
+          {
+            profile_id: profileId,
+            theme: "dark",
+            timezone: DEFAULT_TIMEZONE,
+            daily_study_target_minutes: DEFAULT_DAILY_STUDY_TARGET_MINUTES,
+            routine_activities: DEFAULT_ROUTINE_ACTIVITIES,
+          },
+          { onConflict: "profile_id", ignoreDuplicates: true }
+        );
+        if (error) throw wrapSupabaseError(error, "user_settings");
       }
 
-      // 7. Notification Preferences
+      // 6. Notification Preferences for profile
       const { data: existingNotif } = await db
         .from("notification_preferences")
         .select("id")
+        .eq("profile_id", profileId)
         .limit(1);
       if (!existingNotif || existingNotif.length === 0) {
-        const { error } = await db.from("notification_preferences").insert({
-          timetable_reminders: true,
-          study_session_reminders: true,
-          pending_task_reminders: true,
-          overdue_task_notifications: true,
-          exam_reminders: true,
-          reminder_lead_minutes: 15,
-        });
-        if (error) throw new Error(error.message);
+        const { error } = await db.from("notification_preferences").upsert(
+          {
+            profile_id: profileId,
+            timetable_reminders: true,
+            study_session_reminders: true,
+            pending_task_reminders: true,
+            overdue_task_notifications: true,
+            exam_reminders: true,
+            reminder_lead_minutes: 15,
+          },
+          { onConflict: "profile_id", ignoreDuplicates: true }
+        );
+        if (error) throw wrapSupabaseError(error, "notification_preferences");
       }
     })().catch((err) => {
-      seedPromise = null;
+      profileSeedPromises.delete(profileId);
       throw err;
     });
+    profileSeedPromises.set(profileId, pending);
   }
-  return seedPromise;
+  return pending;
+}
+
+function mapProfile(row: Record<string, unknown>): UserProfile {
+  return {
+    id: row.id as string,
+    email: row.email as string,
+    fullName: row.full_name as string,
+    address: (row.address as string) ?? "",
+    phoneNo: (row.phone_no as string) ?? "",
+    zipCode: (row.zip_code as string) ?? "",
+    school: (row.school as string) ?? "",
+    gender: (row.gender === "Female" ? "Female" : "Male") as Gender,
+    dateOfBirth: (row.date_of_birth as string | null) ?? null,
+    nic: (row.nic as string) ?? "",
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
 }
 
 function mapSubject(row: Record<string, unknown>): SubjectRecord {
@@ -358,12 +428,16 @@ function mapStudySession(row: Record<string, unknown>): StudySessionRecord {
   };
 }
 
-async function activateTermIfNotStarted(termId: string): Promise<void> {
+async function activateTermIfNotStarted(
+  profileId: string,
+  termId: string
+): Promise<void> {
   const db = getSupabaseAdminClient();
   const { data: term } = await db
     .from("terms")
     .select("id, status, activated_at, start_date")
     .eq("id", termId)
+    .eq("profile_id", profileId)
     .single();
   if (!term || term.status !== "not_started") return;
 
@@ -375,10 +449,14 @@ async function activateTermIfNotStarted(termId: string): Promise<void> {
       start_date: term.start_date ?? toColomboDateString(),
     })
     .eq("id", termId)
+    .eq("profile_id", profileId)
     .eq("status", "not_started");
 }
 
-async function ensureDailyRecordInDb(date: string): Promise<{
+async function ensureDailyRecordInDb(
+  profileId: string,
+  date: string
+): Promise<{
   id: string;
   record_date: string;
   notes: string;
@@ -387,6 +465,7 @@ async function ensureDailyRecordInDb(date: string): Promise<{
   const { data: existing } = await db
     .from("daily_records")
     .select("id, record_date, notes")
+    .eq("profile_id", profileId)
     .eq("record_date", date)
     .maybeSingle();
 
@@ -394,14 +473,18 @@ async function ensureDailyRecordInDb(date: string): Promise<{
 
   const { data: created, error } = await db
     .from("daily_records")
-    .upsert({ record_date: date, notes: "" }, { onConflict: "record_date" })
+    .upsert(
+      { profile_id: profileId, record_date: date, notes: "" },
+      { onConflict: "profile_id,record_date" }
+    )
     .select("id, record_date, notes")
     .single();
-  if (error) throw new Error(error.message);
+  if (error) throw wrapSupabaseError(error, "daily_records");
 
   const { data: settingsRow } = await db
     .from("user_settings")
     .select("routine_activities")
+    .eq("profile_id", profileId)
     .limit(1)
     .maybeSingle();
 
@@ -412,6 +495,7 @@ async function ensureDailyRecordInDb(date: string): Promise<{
   if (templates.length > 0) {
     await db.from("daily_activity_entries").upsert(
       templates.map((tpl) => ({
+        profile_id: profileId,
         daily_record_id: created.id,
         activity_key: tpl.key,
         activity_label: tpl.label,
@@ -428,6 +512,7 @@ async function ensureDailyRecordInDb(date: string): Promise<{
 
   await db.from("sleep_records").upsert(
     {
+      profile_id: profileId,
       daily_record_id: created.id,
       evening_sleep_minutes: 0,
       night_sleep_minutes: 0,
@@ -441,6 +526,7 @@ async function ensureDailyRecordInDb(date: string): Promise<{
 }
 
 async function buildDailyBundleFromDb(
+  profileId: string,
   row: { id: string; record_date: string; notes: string },
   subjects: SubjectRecord[],
   timerSessions: StudySessionRecord[]
@@ -452,15 +538,18 @@ async function buildDailyBundleFromDb(
         .from("daily_activity_entries")
         .select("*")
         .eq("daily_record_id", row.id)
+        .eq("profile_id", profileId)
         .order("sort_order", { ascending: true }),
       db
         .from("daily_study_entries")
         .select("*")
-        .eq("daily_record_id", row.id),
+        .eq("daily_record_id", row.id)
+        .eq("profile_id", profileId),
       db
         .from("sleep_records")
         .select("*")
         .eq("daily_record_id", row.id)
+        .eq("profile_id", profileId)
         .maybeSingle(),
     ]);
 
@@ -543,8 +632,119 @@ async function buildDailyBundleFromDb(
 export class SupabaseStudyHubRepository implements StudyHubRepository {
   readonly mode = "supabase" as const;
 
-  async getDashboardSnapshot(): Promise<DashboardSnapshot> {
-    await ensureSeeded();
+  async signupProfile(input: CreateProfileInput): Promise<UserProfile> {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes("@")) {
+      throw new Error("Please enter a valid email address.");
+    }
+    if (!input.password || input.password.length < 6) {
+      throw new Error("Password must be at least 6 characters.");
+    }
+    if (!input.fullName.trim()) {
+      throw new Error("Full name is required.");
+    }
+
+    const db = getSupabaseAdminClient();
+    const { data: existing, error: checkErr } = await db
+      .from("profiles")
+      .select("id")
+      .eq("email", normalizedEmail)
+      .maybeSingle();
+    if (checkErr) throw wrapSupabaseError(checkErr, "profiles lookup");
+    if (existing) {
+      throw new Error("An account with this email already exists.");
+    }
+
+    const { data: inserted, error: insErr } = await db
+      .from("profiles")
+      .insert({
+        email: normalizedEmail,
+        password_hash: hashPassword(input.password),
+        full_name: input.fullName.trim(),
+        address: input.address.trim(),
+        phone_no: input.phoneNo.trim(),
+        zip_code: input.zipCode.trim(),
+        school: input.school.trim(),
+        gender: input.gender === "Female" ? "Female" : "Male",
+        date_of_birth: input.dateOfBirth ? input.dateOfBirth.trim() : null,
+        nic: input.nic.trim(),
+      })
+      .select("*")
+      .single();
+    if (insErr) throw wrapSupabaseError(insErr, "profiles insert");
+
+    const profile = mapProfile(inserted);
+    await ensureProfileWorkspaceSeeded(profile.id);
+    return profile;
+  }
+
+  async authenticateProfile(
+    email: string,
+    password: string
+  ): Promise<UserProfile | null> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const db = getSupabaseAdminClient();
+    const { data, error } = await db
+      .from("profiles")
+      .select("*")
+      .eq("email", normalizedEmail)
+      .maybeSingle();
+    if (error) throw wrapSupabaseError(error, "profiles login");
+    if (!data) return null;
+    if (!verifyPassword(password, String(data.password_hash ?? ""))) {
+      return null;
+    }
+    const profile = mapProfile(data);
+    await ensureProfileWorkspaceSeeded(profile.id);
+    return profile;
+  }
+
+  async getProfileById(profileId: string): Promise<UserProfile | null> {
+    const db = getSupabaseAdminClient();
+    const { data, error } = await db
+      .from("profiles")
+      .select("*")
+      .eq("id", profileId)
+      .maybeSingle();
+    if (error) throw wrapSupabaseError(error, "profiles fetch");
+    return data ? mapProfile(data) : null;
+  }
+
+  async updateProfile(
+    profileId: string,
+    patch: UpdateProfileInput
+  ): Promise<UserProfile> {
+    const db = getSupabaseAdminClient();
+    const payload: Record<string, unknown> = {};
+    if (patch.fullName !== undefined && patch.fullName.trim()) {
+      payload.full_name = patch.fullName.trim();
+    }
+    if (patch.address !== undefined) payload.address = patch.address.trim();
+    if (patch.phoneNo !== undefined) payload.phone_no = patch.phoneNo.trim();
+    if (patch.zipCode !== undefined) payload.zip_code = patch.zipCode.trim();
+    if (patch.school !== undefined) payload.school = patch.school.trim();
+    if (patch.gender !== undefined) {
+      payload.gender = patch.gender === "Female" ? "Female" : "Male";
+    }
+    if (patch.dateOfBirth !== undefined) {
+      payload.date_of_birth = patch.dateOfBirth
+        ? patch.dateOfBirth.trim()
+        : null;
+    }
+    if (patch.nic !== undefined) payload.nic = patch.nic.trim();
+
+    const { data, error } = await db
+      .from("profiles")
+      .update(payload)
+      .eq("id", profileId)
+      .select("*")
+      .single();
+    if (error) throw wrapSupabaseError(error, "profiles update");
+    return mapProfile(data);
+  }
+
+  async getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const todayDate = toColomboDateString();
 
@@ -563,19 +763,39 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       { data: examRows },
     ] = await Promise.all([
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
-      db.from("terms").select("*").order("term_number", { ascending: true }),
-      db.from("term_subjects").select("*"),
-      db.from("chapter_practice_categories").select("*"),
-      db.from("chapters").select("*").order("sort_order", { ascending: true }),
-      db.from("tasks").select("*"),
-      db.from("study_sessions").select("*"),
-      db.from("timetable_sessions").select("*"),
-      db.from("daily_records").select("id, record_date"),
-      db.from("daily_study_entries").select("*"),
-      db.from("user_settings").select("*").limit(1).maybeSingle(),
+      db
+        .from("terms")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("term_number", { ascending: true }),
+      db.from("term_subjects").select("*").eq("profile_id", profileId),
+      db
+        .from("chapter_practice_categories")
+        .select("*")
+        .eq("profile_id", profileId),
+      db
+        .from("chapters")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("sort_order", { ascending: true }),
+      db.from("tasks").select("*").eq("profile_id", profileId),
+      db.from("study_sessions").select("*").eq("profile_id", profileId),
+      db.from("timetable_sessions").select("*").eq("profile_id", profileId),
+      db
+        .from("daily_records")
+        .select("id, record_date")
+        .eq("profile_id", profileId),
+      db.from("daily_study_entries").select("*").eq("profile_id", profileId),
+      db
+        .from("user_settings")
+        .select("*")
+        .eq("profile_id", profileId)
+        .limit(1)
+        .maybeSingle(),
       db
         .from("exams")
         .select("*")
+        .eq("profile_id", profileId)
         .gte("exam_date", todayDate)
         .order("exam_date", { ascending: true })
         .limit(5),
@@ -695,8 +915,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async getAcademicWorkspace(): Promise<AcademicWorkspaceData> {
-    await ensureSeeded();
+  async getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const [
       { data: subjRows },
@@ -708,15 +928,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       { data: sessRows },
     ] = await Promise.all([
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
-      db.from("terms").select("*").order("term_number", { ascending: true }),
-      db.from("term_subjects").select("*"),
+      db
+        .from("terms")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("term_number", { ascending: true }),
+      db.from("term_subjects").select("*").eq("profile_id", profileId),
       db
         .from("chapter_practice_categories")
         .select("*")
+        .eq("profile_id", profileId)
         .order("sort_order", { ascending: true }),
-      db.from("chapters").select("*").order("sort_order", { ascending: true }),
-      db.from("tasks").select("*"),
-      db.from("study_sessions").select("*"),
+      db
+        .from("chapters")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("sort_order", { ascending: true }),
+      db.from("tasks").select("*").eq("profile_id", profileId),
+      db.from("study_sessions").select("*").eq("profile_id", profileId),
     ]);
 
     return {
@@ -742,6 +971,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   }
 
   async updateTerm(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -752,12 +982,13 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       targetEndDate?: string | null;
     }
   ): Promise<TermRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data: current, error: getErr } = await db
       .from("terms")
       .select("*")
       .eq("id", id)
+      .eq("profile_id", profileId)
       .single();
     if (getErr || !current) throw new Error("Term not found.");
 
@@ -801,22 +1032,27 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("terms")
       .update(updatePayload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "terms update");
     return mapTerm(updated);
   }
 
-  async createPracticeCategory(input: {
-    termSubjectId: string;
-    sectionKey: SectionKey;
-    name: string;
-  }): Promise<PracticeCategoryRecord> {
-    await ensureSeeded();
+  async createPracticeCategory(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey: SectionKey;
+      name: string;
+    }
+  ): Promise<PracticeCategoryRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data: existing } = await db
       .from("chapter_practice_categories")
       .select("slug, sort_order")
+      .eq("profile_id", profileId)
       .eq("term_subject_id", input.termSubjectId)
       .eq("section_key", input.sectionKey);
 
@@ -832,6 +1068,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const { data, error } = await db
       .from("chapter_practice_categories")
       .insert({
+        profile_id: profileId,
         term_subject_id: input.termSubjectId,
         section_key: input.sectionKey,
         name: input.name.trim(),
@@ -840,7 +1077,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "practice category insert");
     return {
       id: data.id,
       termSubjectId: data.term_subject_id,
@@ -852,10 +1089,11 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   }
 
   async updatePracticeCategory(
+    profileId: string,
     id: string,
     patch: { name?: string; sortOrder?: number }
   ): Promise<PracticeCategoryRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.name !== undefined && patch.name.trim()) {
@@ -867,9 +1105,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("chapter_practice_categories")
       .update(payload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "practice category update");
     return {
       id: data.id,
       termSubjectId: data.term_subject_id,
@@ -880,28 +1119,33 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async deletePracticeCategory(id: string): Promise<void> {
-    await ensureSeeded();
+  async deletePracticeCategory(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { error } = await db
       .from("chapter_practice_categories")
       .delete()
-      .eq("id", id);
-    if (error) throw new Error(error.message);
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "practice category delete");
   }
 
-  async createChapter(input: {
-    termSubjectId: string;
-    sectionKey: SectionKey;
-    name: string;
-    notes?: string;
-    targetDate?: string | null;
-  }): Promise<ChapterRecord> {
-    await ensureSeeded();
+  async createChapter(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey: SectionKey;
+      name: string;
+      notes?: string;
+      targetDate?: string | null;
+    }
+  ): Promise<ChapterRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data: existing } = await db
       .from("chapters")
       .select("sort_order")
+      .eq("profile_id", profileId)
       .eq("term_subject_id", input.termSubjectId)
       .eq("section_key", input.sectionKey);
     const maxOrder = (existing ?? []).reduce(
@@ -912,6 +1156,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const { data, error } = await db
       .from("chapters")
       .insert({
+        profile_id: profileId,
         term_subject_id: input.termSubjectId,
         section_key: input.sectionKey,
         name: input.name.trim(),
@@ -923,11 +1168,12 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "chapter insert");
     return mapChapter(data);
   }
 
   async updateChapter(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -938,7 +1184,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       categoryCompletions?: Record<string, boolean>;
     }
   ): Promise<ChapterRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.name !== undefined && patch.name.trim()) {
@@ -958,9 +1204,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("chapters")
       .update(payload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "chapter update");
 
     if (
       patch.categoryCompletions &&
@@ -970,60 +1217,77 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         .from("term_subjects")
         .select("term_id")
         .eq("id", data.term_subject_id)
+        .eq("profile_id", profileId)
         .single();
       if (ts?.term_id) {
-        await activateTermIfNotStarted(ts.term_id);
+        await activateTermIfNotStarted(profileId, ts.term_id);
       }
     }
 
     return mapChapter(data);
   }
 
-  async reorderChapters(orderedIds: string[]): Promise<void> {
-    await ensureSeeded();
+  async reorderChapters(
+    profileId: string,
+    orderedIds: string[]
+  ): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     await Promise.all(
       orderedIds.map((id, idx) =>
-        db.from("chapters").update({ sort_order: idx + 1 }).eq("id", id)
+        db
+          .from("chapters")
+          .update({ sort_order: idx + 1 })
+          .eq("id", id)
+          .eq("profile_id", profileId)
       )
     );
   }
 
-  async deleteChapter(id: string): Promise<void> {
-    await ensureSeeded();
+  async deleteChapter(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const { error } = await db.from("chapters").delete().eq("id", id);
-    if (error) throw new Error(error.message);
+    const { error } = await db
+      .from("chapters")
+      .delete()
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "chapter delete");
   }
 
-  async listTasks(): Promise<TaskRecord[]> {
-    await ensureSeeded();
+  async listTasks(profileId: string): Promise<TaskRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("tasks")
       .select("*")
+      .eq("profile_id", profileId)
       .order("created_at", { ascending: false });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "tasks list");
     return (data ?? []).map(mapTask);
   }
 
-  async createTask(input: {
-    termId: string;
-    subjectId: string;
-    chapterId?: string | null;
-    practiceCategoryId?: string | null;
-    title: string;
-    description?: string;
-    priority?: TaskPriority;
-    dueDate?: string | null;
-    status?: TaskStatus;
-  }): Promise<TaskRecord> {
-    await ensureSeeded();
+  async createTask(
+    profileId: string,
+    input: {
+      termId: string;
+      subjectId: string;
+      chapterId?: string | null;
+      practiceCategoryId?: string | null;
+      title: string;
+      description?: string;
+      priority?: TaskPriority;
+      dueDate?: string | null;
+      status?: TaskStatus;
+    }
+  ): Promise<TaskRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const status = input.status ?? "not_started";
     const { data, error } = await db
       .from("tasks")
       .insert({
+        profile_id: profileId,
         term_id: input.termId,
         subject_id: input.subjectId,
         chapter_id: input.chapterId ?? null,
@@ -1037,15 +1301,16 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "task insert");
 
     if (status === "in_progress" || status === "completed") {
-      await activateTermIfNotStarted(input.termId);
+      await activateTermIfNotStarted(profileId, input.termId);
     }
     return mapTask(data);
   }
 
   async updateTask(
+    profileId: string,
     id: string,
     patch: {
       termId?: string;
@@ -1059,7 +1324,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       status?: TaskStatus;
     }
   ): Promise<TaskRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.termId !== undefined) payload.term_id = patch.termId;
@@ -1084,54 +1349,64 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("tasks")
       .update(payload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "task update");
 
     if (patch.status === "in_progress" || patch.status === "completed") {
-      await activateTermIfNotStarted(data.term_id);
+      await activateTermIfNotStarted(profileId, data.term_id);
     }
 
     return mapTask(data);
   }
 
-  async deleteTask(id: string): Promise<void> {
-    await ensureSeeded();
+  async deleteTask(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const { error } = await db.from("tasks").delete().eq("id", id);
-    if (error) throw new Error(error.message);
+    const { error } = await db
+      .from("tasks")
+      .delete()
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "task delete");
   }
 
-  async listTimetable(): Promise<TimetableSessionRecord[]> {
-    await ensureSeeded();
+  async listTimetable(profileId: string): Promise<TimetableSessionRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("timetable_sessions")
       .select("*")
+      .eq("profile_id", profileId)
       .order("day_of_week", { ascending: true })
       .order("start_time", { ascending: true });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "timetable list");
     return (data ?? []).map(mapTimetable);
   }
 
-  async createTimetableSlot(input: {
-    dayOfWeek: number;
-    title: string;
-    activityType: TimetableActivityType;
-    isStudySlot: boolean;
-    isRecurring?: boolean;
-    startTime: string;
-    endTime: string;
-    termId?: string | null;
-    subjectId?: string | null;
-    chapterId?: string | null;
-    notes?: string;
-  }): Promise<TimetableSessionRecord> {
-    await ensureSeeded();
+  async createTimetableSlot(
+    profileId: string,
+    input: {
+      dayOfWeek: number;
+      title: string;
+      activityType: TimetableActivityType;
+      isStudySlot: boolean;
+      isRecurring?: boolean;
+      startTime: string;
+      endTime: string;
+      termId?: string | null;
+      subjectId?: string | null;
+      chapterId?: string | null;
+      notes?: string;
+    }
+  ): Promise<TimetableSessionRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("timetable_sessions")
       .insert({
+        profile_id: profileId,
         day_of_week: input.dayOfWeek,
         title: input.title.trim(),
         activity_type: input.activityType,
@@ -1146,15 +1421,16 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "timetable insert");
     return mapTimetable(data);
   }
 
   async updateTimetableSlot(
+    profileId: string,
     id: string,
     patch: Partial<Omit<TimetableSessionRecord, "id">>
   ): Promise<TimetableSessionRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.dayOfWeek !== undefined) payload.day_of_week = patch.dayOfWeek;
@@ -1179,34 +1455,39 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("timetable_sessions")
       .update(payload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "timetable update");
     return mapTimetable(data);
   }
 
-  async deleteTimetableSlot(id: string): Promise<void> {
-    await ensureSeeded();
+  async deleteTimetableSlot(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { error } = await db
       .from("timetable_sessions")
       .delete()
-      .eq("id", id);
-    if (error) throw new Error(error.message);
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "timetable delete");
   }
 
-  async resetTimetableToDefaults(): Promise<TimetableSessionRecord[]> {
-    await ensureSeeded();
+  async resetTimetableToDefaults(
+    profileId: string
+  ): Promise<TimetableSessionRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     await db
       .from("timetable_sessions")
       .delete()
-      .neq("id", "00000000-0000-0000-0000-000000000000");
+      .eq("profile_id", profileId);
 
     const { data, error } = await db
       .from("timetable_sessions")
       .insert(
         PRELOADED_TIMETABLE.map((slot) => ({
+          profile_id: profileId,
           day_of_week: slot.dayOfWeek,
           title: slot.title,
           activity_type: slot.activityType,
@@ -1220,56 +1501,77 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .select("*")
       .order("day_of_week", { ascending: true })
       .order("start_time", { ascending: true });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "timetable reset");
     return (data ?? []).map(mapTimetable);
   }
 
-  async getDailyRecord(date: string): Promise<DailyRecordBundle> {
-    await ensureSeeded();
+  async getDailyRecord(
+    profileId: string,
+    date: string
+  ): Promise<DailyRecordBundle> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const row = await ensureDailyRecordInDb(date);
+    const row = await ensureDailyRecordInDb(profileId, date);
     const [{ data: subjRows }, { data: sessRows }] = await Promise.all([
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
-      db.from("study_sessions").select("*").eq("source", "timer"),
+      db
+        .from("study_sessions")
+        .select("*")
+        .eq("profile_id", profileId)
+        .eq("source", "timer"),
     ]);
     return buildDailyBundleFromDb(
+      profileId,
       row,
       (subjRows ?? []).map(mapSubject),
       (sessRows ?? []).map(mapStudySession)
     );
   }
 
-  async getWeeklyRecords(dates: string[]): Promise<DailyRecordBundle[]> {
-    await ensureSeeded();
+  async getWeeklyRecords(
+    profileId: string,
+    dates: string[]
+  ): Promise<DailyRecordBundle[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const [{ data: subjRows }, { data: sessRows }] = await Promise.all([
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
-      db.from("study_sessions").select("*").eq("source", "timer"),
+      db
+        .from("study_sessions")
+        .select("*")
+        .eq("profile_id", profileId)
+        .eq("source", "timer"),
     ]);
     const subjects = (subjRows ?? []).map(mapSubject);
     const sessions = (sessRows ?? []).map(mapStudySession);
 
     const bundles: DailyRecordBundle[] = [];
     for (const date of dates) {
-      const row = await ensureDailyRecordInDb(date);
-      bundles.push(await buildDailyBundleFromDb(row, subjects, sessions));
+      const row = await ensureDailyRecordInDb(profileId, date);
+      bundles.push(
+        await buildDailyBundleFromDb(profileId, row, subjects, sessions)
+      );
     }
     return bundles;
   }
 
-  async updateDailyActivity(input: {
-    date: string;
-    activityKey: string;
-    completed?: boolean;
-    actualTime?: string;
-    durationMinutes?: number | null;
-    notes?: string;
-  }): Promise<DailyRecordBundle> {
-    await ensureSeeded();
+  async updateDailyActivity(
+    profileId: string,
+    input: {
+      date: string;
+      activityKey: string;
+      completed?: boolean;
+      actualTime?: string;
+      durationMinutes?: number | null;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const row = await ensureDailyRecordInDb(input.date);
+    const row = await ensureDailyRecordInDb(profileId, input.date);
 
     const payload: Record<string, unknown> = {
+      profile_id: profileId,
       daily_record_id: row.id,
       activity_key: input.activityKey,
     };
@@ -1284,6 +1586,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("daily_activity_entries")
       .select("id")
       .eq("daily_record_id", row.id)
+      .eq("profile_id", profileId)
       .eq("activity_key", input.activityKey)
       .maybeSingle();
 
@@ -1291,7 +1594,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       await db
         .from("daily_activity_entries")
         .update(payload)
-        .eq("id", existing.id);
+        .eq("id", existing.id)
+        .eq("profile_id", profileId);
     } else {
       await db.from("daily_activity_entries").insert({
         ...payload,
@@ -1300,22 +1604,26 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       });
     }
 
-    return this.getDailyRecord(input.date);
+    return this.getDailyRecord(profileId, input.date);
   }
 
-  async upsertDailyManualStudy(input: {
-    date: string;
-    subjectId: string;
-    category: StudyCategory;
-    durationMinutes: number;
-    notes?: string;
-  }): Promise<DailyRecordBundle> {
-    await ensureSeeded();
+  async upsertDailyManualStudy(
+    profileId: string,
+    input: {
+      date: string;
+      subjectId: string;
+      category: StudyCategory;
+      durationMinutes: number;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const row = await ensureDailyRecordInDb(input.date);
+    const row = await ensureDailyRecordInDb(profileId, input.date);
 
     const { error } = await db.from("daily_study_entries").upsert(
       {
+        profile_id: profileId,
         daily_record_id: row.id,
         subject_id: input.subjectId,
         category: input.category,
@@ -1324,23 +1632,27 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       },
       { onConflict: "daily_record_id,subject_id,category" }
     );
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "daily study upsert");
 
-    return this.getDailyRecord(input.date);
+    return this.getDailyRecord(profileId, input.date);
   }
 
-  async updateDailySleep(input: {
-    date: string;
-    eveningSleepMinutes?: number;
-    nightSleepMinutes?: number;
-    sleepingTime?: string;
-    notes?: string;
-  }): Promise<DailyRecordBundle> {
-    await ensureSeeded();
+  async updateDailySleep(
+    profileId: string,
+    input: {
+      date: string;
+      eveningSleepMinutes?: number;
+      nightSleepMinutes?: number;
+      sleepingTime?: string;
+      notes?: string;
+    }
+  ): Promise<DailyRecordBundle> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const row = await ensureDailyRecordInDb(input.date);
+    const row = await ensureDailyRecordInDb(profileId, input.date);
 
     const payload: Record<string, unknown> = {
+      profile_id: profileId,
       daily_record_id: row.id,
     };
     if (input.eveningSleepMinutes !== undefined) {
@@ -1363,54 +1675,64 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const { error } = await db
       .from("sleep_records")
       .upsert(payload, { onConflict: "daily_record_id" });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "sleep record upsert");
 
-    return this.getDailyRecord(input.date);
+    return this.getDailyRecord(profileId, input.date);
   }
 
   async updateDailyNotes(
+    profileId: string,
     date: string,
     notes: string
   ): Promise<DailyRecordBundle> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const row = await ensureDailyRecordInDb(date);
-    await db.from("daily_records").update({ notes }).eq("id", row.id);
-    return this.getDailyRecord(date);
+    const row = await ensureDailyRecordInDb(profileId, date);
+    await db
+      .from("daily_records")
+      .update({ notes })
+      .eq("id", row.id)
+      .eq("profile_id", profileId);
+    return this.getDailyRecord(profileId, date);
   }
 
-  async listStudySessions(): Promise<StudySessionRecord[]> {
-    await ensureSeeded();
+  async listStudySessions(profileId: string): Promise<StudySessionRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("study_sessions")
       .select("*")
+      .eq("profile_id", profileId)
       .order("started_at", { ascending: false });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "study_sessions list");
     return (data ?? []).map(mapStudySession);
   }
 
-  async createStudySession(input: {
-    clientSessionId?: string | null;
-    termId: string;
-    subjectId: string;
-    chapterId?: string | null;
-    taskId?: string | null;
-    category: StudyCategory;
-    source: "timer" | "manual";
-    startedAt: string;
-    endedAt: string;
-    activeDurationSeconds: number;
-    pausedDurationSeconds?: number;
-    notes?: string;
-  }): Promise<StudySessionRecord> {
-    await ensureSeeded();
+  async createStudySession(
+    profileId: string,
+    input: {
+      clientSessionId?: string | null;
+      termId: string;
+      subjectId: string;
+      chapterId?: string | null;
+      taskId?: string | null;
+      category: StudyCategory;
+      source: "timer" | "manual";
+      startedAt: string;
+      endedAt: string;
+      activeDurationSeconds: number;
+      pausedDurationSeconds?: number;
+      notes?: string;
+    }
+  ): Promise<StudySessionRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
 
     if (input.clientSessionId) {
       const { data: existing } = await db
         .from("study_sessions")
         .select("*")
+        .eq("profile_id", profileId)
         .eq("client_session_id", input.clientSessionId)
         .maybeSingle();
       if (existing) return mapStudySession(existing);
@@ -1423,6 +1745,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const { data, error } = await db
       .from("study_sessions")
       .insert({
+        profile_id: profileId,
         client_session_id: input.clientSessionId ?? null,
         term_id: input.termId,
         subject_id: input.subjectId,
@@ -1441,13 +1764,14 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "study session insert");
 
-    await activateTermIfNotStarted(input.termId);
+    await activateTermIfNotStarted(profileId, input.termId);
     return mapStudySession(data);
   }
 
   async updateStudySession(
+    profileId: string,
     id: string,
     patch: {
       termId?: string;
@@ -1461,7 +1785,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       notes?: string;
     }
   ): Promise<StudySessionRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.termId !== undefined) payload.term_id = patch.termId;
@@ -1483,27 +1807,33 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("study_sessions")
       .update(payload)
       .eq("id", id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "study session update");
     return mapStudySession(data);
   }
 
-  async deleteStudySession(id: string): Promise<void> {
-    await ensureSeeded();
+  async deleteStudySession(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const { error } = await db.from("study_sessions").delete().eq("id", id);
-    if (error) throw new Error(error.message);
+    const { error } = await db
+      .from("study_sessions")
+      .delete()
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "study session delete");
   }
 
-  async listExams(): Promise<ExamRecord[]> {
-    await ensureSeeded();
+  async listExams(profileId: string): Promise<ExamRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("exams")
       .select("*, exam_results(*)")
+      .eq("profile_id", profileId)
       .order("exam_date", { ascending: false });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "exams list");
 
     return (data ?? []).map((row) => {
       const res = Array.isArray(row.exam_results)
@@ -1530,16 +1860,19 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     });
   }
 
-  async createExam(input: {
-    name: string;
-    examDate: string;
-    termId: string;
-    subjectId: string;
-    marksObtained: number;
-    totalMarks: number;
-    notes?: string;
-  }): Promise<ExamRecord> {
-    await ensureSeeded();
+  async createExam(
+    profileId: string,
+    input: {
+      name: string;
+      examDate: string;
+      termId: string;
+      subjectId: string;
+      marksObtained: number;
+      totalMarks: number;
+      notes?: string;
+    }
+  ): Promise<ExamRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const percentage = calculateExamPercentage(
       input.marksObtained,
       input.totalMarks
@@ -1548,6 +1881,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const { data: examRow, error: examErr } = await db
       .from("exams")
       .insert({
+        profile_id: profileId,
         name: input.name.trim(),
         exam_date: input.examDate,
         term_id: input.termId,
@@ -1556,16 +1890,21 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       })
       .select("*")
       .single();
-    if (examErr) throw new Error(examErr.message);
+    if (examErr) throw wrapSupabaseError(examErr, "exam insert");
 
     const { error: resErr } = await db.from("exam_results").insert({
+      profile_id: profileId,
       exam_id: examRow.id,
       marks_obtained: input.marksObtained,
       total_marks: input.totalMarks,
     });
     if (resErr) {
-      await db.from("exams").delete().eq("id", examRow.id);
-      throw new Error(resErr.message);
+      await db
+        .from("exams")
+        .delete()
+        .eq("id", examRow.id)
+        .eq("profile_id", profileId);
+      throw wrapSupabaseError(resErr, "exam_results insert");
     }
 
     return {
@@ -1584,6 +1923,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   }
 
   async updateExam(
+    profileId: string,
     id: string,
     patch: {
       name?: string;
@@ -1595,12 +1935,13 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       notes?: string;
     }
   ): Promise<ExamRecord> {
-    await ensureSeeded();
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data: existing, error: fetchErr } = await db
       .from("exams")
       .select("*, exam_results(*)")
       .eq("id", id)
+      .eq("profile_id", profileId)
       .single();
     if (fetchErr || !existing) throw new Error("Examination not found.");
 
@@ -1628,24 +1969,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         .from("exams")
         .update(examPayload)
         .eq("id", id)
+        .eq("profile_id", profileId)
         .select("*")
         .single();
-      if (error) throw new Error(error.message);
+      if (error) throw wrapSupabaseError(error, "exam update");
       updatedExam = data;
     }
 
     if (patch.marksObtained !== undefined || patch.totalMarks !== undefined) {
-      const { error } = await db
-        .from("exam_results")
-        .upsert(
-          {
-            exam_id: id,
-            marks_obtained: nextObtained,
-            total_marks: nextTotal,
-          },
-          { onConflict: "exam_id" }
-        );
-      if (error) throw new Error(error.message);
+      const { error } = await db.from("exam_results").upsert(
+        {
+          profile_id: profileId,
+          exam_id: id,
+          marks_obtained: nextObtained,
+          total_marks: nextTotal,
+        },
+        { onConflict: "exam_id" }
+      );
+      if (error) throw wrapSupabaseError(error, "exam_results upsert");
     }
 
     return {
@@ -1663,22 +2004,29 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async deleteExam(id: string): Promise<void> {
-    await ensureSeeded();
+  async deleteExam(profileId: string, id: string): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const { error } = await db.from("exams").delete().eq("id", id);
-    if (error) throw new Error(error.message);
+    const { error } = await db
+      .from("exams")
+      .delete()
+      .eq("id", id)
+      .eq("profile_id", profileId);
+    if (error) throw wrapSupabaseError(error, "exam delete");
   }
 
-  async getNotificationPreferences(): Promise<NotificationPreferencesRecord> {
-    await ensureSeeded();
+  async getNotificationPreferences(
+    profileId: string
+  ): Promise<NotificationPreferencesRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("notification_preferences")
       .select("*")
+      .eq("profile_id", profileId)
       .limit(1)
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "notification_preferences");
     return {
       id: data.id,
       timetableReminders: Boolean(data.timetable_reminders),
@@ -1691,10 +2039,11 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   }
 
   async updateNotificationPreferences(
+    profileId: string,
     patch: Partial<Omit<NotificationPreferencesRecord, "id">>
   ): Promise<NotificationPreferencesRecord> {
-    await ensureSeeded();
-    const current = await this.getNotificationPreferences();
+    await ensureProfileWorkspaceSeeded(profileId);
+    const current = await this.getNotificationPreferences(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.timetableReminders !== undefined) {
@@ -1720,9 +2069,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("notification_preferences")
       .update(payload)
       .eq("id", current.id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "notification_preferences update");
     return {
       id: data.id,
       timetableReminders: Boolean(data.timetable_reminders),
@@ -1734,14 +2084,17 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async listPushSubscriptions(): Promise<PushSubscriptionRecord[]> {
-    await ensureSeeded();
+  async listPushSubscriptions(
+    profileId: string
+  ): Promise<PushSubscriptionRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("push_subscriptions")
       .select("*")
+      .eq("profile_id", profileId)
       .order("created_at", { ascending: false });
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "push_subscriptions list");
     return (data ?? []).map((r) => ({
       id: r.id,
       endpoint: r.endpoint,
@@ -1752,28 +2105,32 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     }));
   }
 
-  async savePushSubscription(input: {
-    endpoint: string;
-    p256dh: string;
-    auth: string;
-    userAgent?: string;
-  }): Promise<PushSubscriptionRecord> {
-    await ensureSeeded();
+  async savePushSubscription(
+    profileId: string,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      userAgent?: string;
+    }
+  ): Promise<PushSubscriptionRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("push_subscriptions")
       .upsert(
         {
+          profile_id: profileId,
           endpoint: input.endpoint,
           p256dh: input.p256dh,
           auth: input.auth,
           user_agent: input.userAgent ?? "",
         },
-        { onConflict: "endpoint" }
+        { onConflict: "profile_id,endpoint" }
       )
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "push_subscriptions upsert");
     return {
       id: data.id,
       endpoint: data.endpoint,
@@ -1784,21 +2141,29 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async deletePushSubscription(endpoint: string): Promise<void> {
-    await ensureSeeded();
+  async deletePushSubscription(
+    profileId: string,
+    endpoint: string
+  ): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    await db.from("push_subscriptions").delete().eq("endpoint", endpoint);
+    await db
+      .from("push_subscriptions")
+      .delete()
+      .eq("profile_id", profileId)
+      .eq("endpoint", endpoint);
   }
 
-  async getUserSettings(): Promise<UserSettingsRecord> {
-    await ensureSeeded();
+  async getUserSettings(profileId: string): Promise<UserSettingsRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("user_settings")
       .select("*")
+      .eq("profile_id", profileId)
       .limit(1)
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "user_settings");
     return {
       id: data.id,
       theme: data.theme,
@@ -1810,14 +2175,17 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async updateUserSettings(patch: {
-    theme?: "dark" | "light";
-    timezone?: string;
-    dailyStudyTargetMinutes?: number;
-    routineActivities?: RoutineActivityTemplate[];
-  }): Promise<UserSettingsRecord> {
-    await ensureSeeded();
-    const current = await this.getUserSettings();
+  async updateUserSettings(
+    profileId: string,
+    patch: {
+      theme?: "dark" | "light";
+      timezone?: string;
+      dailyStudyTargetMinutes?: number;
+      routineActivities?: RoutineActivityTemplate[];
+    }
+  ): Promise<UserSettingsRecord> {
+    await ensureProfileWorkspaceSeeded(profileId);
+    const current = await this.getUserSettings(profileId);
     const db = getSupabaseAdminClient();
     const payload: Record<string, unknown> = {};
     if (patch.theme !== undefined) payload.theme = patch.theme;
@@ -1836,9 +2204,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .from("user_settings")
       .update(payload)
       .eq("id", current.id)
+      .eq("profile_id", profileId)
       .select("*")
       .single();
-    if (error) throw new Error(error.message);
+    if (error) throw wrapSupabaseError(error, "user_settings update");
 
     return {
       id: data.id,
@@ -1851,19 +2220,50 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 
-  async exportAllData(): Promise<Record<string, unknown>> {
-    await ensureSeeded();
-    const [workspace, timetable, exams, settings, notif] = await Promise.all([
-      this.getAcademicWorkspace(),
-      this.listTimetable(),
-      this.listExams(),
-      this.getUserSettings(),
-      this.getNotificationPreferences(),
+  async exportAllData(profileId: string): Promise<Record<string, unknown>> {
+    await ensureProfileWorkspaceSeeded(profileId);
+    const db = getSupabaseAdminClient();
+    const [
+      profile,
+      workspace,
+      timetable,
+      exams,
+      settings,
+      notif,
+      { data: dailyRecRows },
+      { data: dailyStudyRows },
+    ] = await Promise.all([
+      this.getProfileById(profileId),
+      this.getAcademicWorkspace(profileId),
+      this.listTimetable(profileId),
+      this.listExams(profileId),
+      this.getUserSettings(profileId),
+      this.getNotificationPreferences(profileId),
+      db
+        .from("daily_records")
+        .select("id, record_date, notes")
+        .eq("profile_id", profileId),
+      db.from("daily_study_entries").select("*").eq("profile_id", profileId),
     ]);
+
     return {
       exportedAt: new Date().toISOString(),
       mode: "supabase",
+      profile,
       ...workspace,
+      dailyRecords: (dailyRecRows ?? []).map((r) => ({
+        id: r.id,
+        recordDate: r.record_date,
+        notes: r.notes ?? "",
+      })),
+      dailyStudyEntries: (dailyStudyRows ?? []).map((m) => ({
+        id: m.id,
+        dailyRecordId: m.daily_record_id,
+        subjectId: m.subject_id,
+        category: m.category,
+        durationMinutes: m.duration_minutes,
+        notes: m.notes ?? "",
+      })),
       timetable,
       exams,
       settings,
@@ -1871,4 +2271,3 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     };
   }
 }
-

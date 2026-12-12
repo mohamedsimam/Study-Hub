@@ -180,7 +180,7 @@ export function TimetableView() {
       />
 
       {error && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
@@ -277,7 +277,7 @@ export function TimetableView() {
                             <div className="text-[11px] tabular-nums text-[var(--text-secondary)] mt-0.5">
                               {slot.startTime} – {slot.endTime}
                               {slot.isStudySlot && (
-                                <span className="ml-2 rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] text-blue-300">
+                                <span className="ml-2 rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] text-blue-700 dark:text-blue-300">
                                   Study Slot
                                 </span>
                               )}

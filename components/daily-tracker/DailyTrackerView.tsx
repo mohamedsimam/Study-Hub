@@ -386,7 +386,7 @@ export function DailyTrackerView() {
 
           {/* Subject-wise Study Record */}
           <div className="space-y-3">
-            <div className="flex items-start gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 p-3.5 text-xs text-blue-300">
+            <div className="flex items-start gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 p-3.5 text-xs text-blue-800 dark:text-blue-300">
               <Info className="h-4 w-4 shrink-0 mt-0.5" />
               <div>
                 <strong>No Double-Counting Guarantee:</strong> Study Timer sessions on{" "}
@@ -728,7 +728,7 @@ export function DailyTrackerView() {
               <div className="text-xs text-[var(--text-secondary)]">
                 Total Study (Week)
               </div>
-              <div className="mt-1 text-xl font-bold tabular-nums text-blue-400">
+              <div className="mt-1 text-xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
                 {data.weeklyMetrics.totalStudyHours} hrs
               </div>
             </Card>
@@ -759,7 +759,7 @@ export function DailyTrackerView() {
               <div className="text-xs text-[var(--text-secondary)]">
                 Routine Completion
               </div>
-              <div className="mt-1 text-xl font-bold tabular-nums text-emerald-400">
+              <div className="mt-1 text-xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                 {data.weeklyMetrics.routineCompletionPercent}%
               </div>
             </Card>
@@ -767,7 +767,7 @@ export function DailyTrackerView() {
               <div className="text-xs text-[var(--text-secondary)]">
                 Total Sleep (Week)
               </div>
-              <div className="mt-1 text-xl font-bold tabular-nums text-violet-400">
+              <div className="mt-1 text-xl font-bold tabular-nums text-violet-600 dark:text-violet-400">
                 {data.weeklyMetrics.totalSleepHours} hrs
               </div>
             </Card>

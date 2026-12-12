@@ -4,7 +4,10 @@ import {
   buildTermSummaries,
   computeDateRangeAnalytics,
 } from "@/lib/analytics/calculations";
-import { handleApiError, requireAuthorized } from "@/lib/api/route-helpers";
+import {
+  handleApiError,
+  requireAuthenticatedProfile,
+} from "@/lib/api/route-helpers";
 import {
   addDaysToDateString,
   getWeekDatesMondayFirst,
@@ -13,9 +16,10 @@ import {
 import { getRepository } from "@/lib/db";
 
 export async function GET(req: Request) {
-  const unauth = await requireAuthorized();
-  if (unauth) return unauth;
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
   try {
+    const profileId = auth.profile.id;
     const url = new URL(req.url);
     const today = toColomboDateString();
     const mode = url.searchParams.get("mode") || "weekly";
@@ -25,8 +29,8 @@ export async function GET(req: Request) {
 
     const repo = getRepository();
     const [workspace, settings] = await Promise.all([
-      repo.getAcademicWorkspace(),
-      repo.getUserSettings(),
+      repo.getAcademicWorkspace(profileId),
+      repo.getUserSettings(profileId),
     ]);
 
     // Determine date window and fetch manual daily records across that window
@@ -70,8 +74,8 @@ export async function GET(req: Request) {
       prevEnd = addDaysToDateString(startDate, -1);
     }
 
-    // Gather manual entries from exported daily records (or weekly range for accuracy)
-    const exported = await repo.exportAllData();
+    // Gather manual entries from exported daily records (scoped to profileId)
+    const exported = await repo.exportAllData(profileId);
     const dailyRecords = (exported.dailyRecords as Array<{ id: string; recordDate: string }> | undefined) ?? [];
     const dailyStudyEntries = (exported.dailyStudyEntries as Array<{
       dailyRecordId: string;
@@ -165,4 +169,3 @@ export async function GET(req: Request) {
     return handleApiError(err);
   }
 }
-

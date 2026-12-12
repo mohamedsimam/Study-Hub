@@ -242,6 +242,47 @@ export interface TimetableSlotSummary {
   chapterName: string | null;
 }
 
+export type Gender = "Male" | "Female";
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  address: string;
+  phoneNo: string;
+  zipCode: string;
+  school: string;
+  gender: Gender;
+  dateOfBirth: string | null;
+  nic: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProfileInput {
+  email: string;
+  password: string;
+  fullName: string;
+  address: string;
+  phoneNo: string;
+  zipCode: string;
+  school: string;
+  gender: Gender;
+  dateOfBirth?: string | null;
+  nic: string;
+}
+
+export interface UpdateProfileInput {
+  fullName?: string;
+  address?: string;
+  phoneNo?: string;
+  zipCode?: string;
+  school?: string;
+  gender?: Gender;
+  dateOfBirth?: string | null;
+  nic?: string;
+}
+
 export interface DashboardSnapshot {
   storageMode: "supabase" | "local";
   todayDate: string;

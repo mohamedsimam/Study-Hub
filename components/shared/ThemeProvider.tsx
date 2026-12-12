@@ -18,6 +18,21 @@ const ThemeContext = createContext<ThemeContextValue>({
 
 const STORAGE_KEY = "study-hub-theme";
 const THEME_EVENT = "study-hub-theme-change";
+let memoryTheme: ThemeMode = "dark";
+
+function applyThemeToDocument(mode: ThemeMode) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.setAttribute("data-theme", mode);
+  root.classList.remove("dark", "light");
+  root.classList.add(mode);
+  root.style.colorScheme = mode;
+
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", mode === "light" ? "#f8fafc" : "#0a0f1a");
+  }
+}
 
 function subscribeTheme(callback: () => void) {
   window.addEventListener("storage", callback);
@@ -29,8 +44,16 @@ function subscribeTheme(callback: () => void) {
 }
 
 function getThemeSnapshot(): ThemeMode {
-  const saved = window.localStorage.getItem(STORAGE_KEY);
-  return saved === "light" ? "light" : "dark";
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEY);
+    if (saved === "light" || saved === "dark") {
+      memoryTheme = saved;
+      return saved;
+    }
+  } catch {
+    // Mobile WebViews with blocked storage fall back cleanly to memoryTheme.
+  }
+  return memoryTheme;
 }
 
 function getServerThemeSnapshot(): ThemeMode {
@@ -45,12 +68,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    applyThemeToDocument(theme);
   }, [theme]);
 
   const setTheme = (next: ThemeMode) => {
-    window.localStorage.setItem(STORAGE_KEY, next);
-    document.documentElement.setAttribute("data-theme", next);
+    memoryTheme = next;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, next);
+    } catch {
+      // Ignore storage quota / private mode failures.
+    }
+    applyThemeToDocument(next);
     window.dispatchEvent(new Event(THEME_EVENT));
   };
 
