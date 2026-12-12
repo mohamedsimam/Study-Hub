@@ -86,7 +86,17 @@ async function ensureSeeded(): Promise<void> {
           })
           .select("id")
           .single();
-        if (insYearErr) throw new Error(insYearErr.message);
+        if (insYearErr) {
+          if (
+            insYearErr.code === "42501" ||
+            /row-level security/i.test(insYearErr.message)
+          ) {
+            throw new Error(
+              "Supabase RLS blocked the insert on academic_years. Either set SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in .env.local, or run data/supabase-setup.sql in your Supabase SQL Editor so the x-study-hub-gate policy is installed."
+            );
+          }
+          throw new Error(insYearErr.message);
+        }
         academicYearId = insertedYear.id;
       }
 
