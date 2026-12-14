@@ -11,7 +11,7 @@ import {
   Square,
 } from "lucide-react";
 import { Card, PageHeader } from "@/components/shared/UI";
-import { STUDY_CATEGORIES } from "@/lib/constants/subjects";
+import { getStudyCategoriesForSubject } from "@/lib/constants/subjects";
 import type { AcademicWorkspaceData } from "@/lib/db/repository";
 import {
   TIMER_STORAGE_KEY,
@@ -358,7 +358,10 @@ export function StudyTimerView() {
               }
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
             >
-              {STUDY_CATEGORIES.map((c) => (
+              {getStudyCategoriesForSubject(
+                (workspace?.subjects ?? []).find((s) => s.id === timer.subjectId)
+                  ?.slug
+              ).map((c) => (
                 <option key={c.key} value={c.key}>
                   {c.label}
                 </option>

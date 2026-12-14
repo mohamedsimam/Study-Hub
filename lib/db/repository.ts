@@ -1,6 +1,7 @@
 import type {
   ChapterLearningStatus,
   ChapterRecord,
+  ChapterUnitRecord,
   CreateProfileInput,
   DailyRecordBundle,
   DashboardSnapshot,
@@ -8,6 +9,7 @@ import type {
   NotificationPreferencesRecord,
   PracticeCategoryRecord,
   PushSubscriptionRecord,
+  RevisionStage,
   RoutineActivityTemplate,
   SectionKey,
   StudyCategory,
@@ -31,9 +33,30 @@ export interface AcademicWorkspaceData {
   terms: TermRecord[];
   termSubjects: TermSubjectRecord[];
   practiceCategories: PracticeCategoryRecord[];
+  chapterUnits: ChapterUnitRecord[];
   chapters: ChapterRecord[];
   tasks: TaskRecord[];
   studySessions: StudySessionRecord[];
+}
+
+export interface DailyBatchUpdateInput {
+  date: string;
+  activities?: Array<{
+    activityKey: string;
+    completed?: boolean;
+    actualTime?: string;
+  }>;
+  manualStudy?: Array<{
+    subjectId: string;
+    category: StudyCategory;
+    durationMinutes: number;
+  }>;
+  sleep?: {
+    eveningSleepMinutes?: number;
+    nightSleepMinutes?: number;
+    sleepingTime?: string;
+  };
+  notes?: string;
 }
 
 export interface StudyHubRepository {
@@ -74,7 +97,7 @@ export interface StudyHubRepository {
     profileId: string,
     input: {
       termSubjectId: string;
-      sectionKey: SectionKey;
+      sectionKey?: SectionKey;
       name: string;
     }
   ): Promise<PracticeCategoryRecord>;
@@ -85,12 +108,32 @@ export interface StudyHubRepository {
   ): Promise<PracticeCategoryRecord>;
   deletePracticeCategory(profileId: string, id: string): Promise<void>;
 
-  // Chapters
+  // Chapter Units (TermSubject -> Unit -> Chapter -> Subchapter)
+  createChapterUnit(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey?: SectionKey;
+      name: string;
+      notes?: string;
+    }
+  ): Promise<ChapterUnitRecord>;
+  updateChapterUnit(
+    profileId: string,
+    id: string,
+    patch: { name?: string; notes?: string; sortOrder?: number }
+  ): Promise<ChapterUnitRecord>;
+  reorderChapterUnits(profileId: string, orderedIds: string[]): Promise<void>;
+  deleteChapterUnit(profileId: string, id: string): Promise<void>;
+
+  // Chapters & Subchapters
   createChapter(
     profileId: string,
     input: {
       termSubjectId: string;
-      sectionKey: SectionKey;
+      sectionKey?: SectionKey;
+      unitId?: string | null;
+      parentChapterId?: string | null;
       name: string;
       notes?: string;
       targetDate?: string | null;
@@ -100,8 +143,11 @@ export interface StudyHubRepository {
     profileId: string,
     id: string,
     patch: {
+      unitId?: string | null;
+      parentChapterId?: string | null;
       name?: string;
       learningStatus?: ChapterLearningStatus;
+      completedDate?: string | null;
       notes?: string;
       targetDate?: string | null;
       sortOrder?: number;
@@ -120,6 +166,8 @@ export interface StudyHubRepository {
       subjectId: string;
       chapterId?: string | null;
       practiceCategoryId?: string | null;
+      revisionChapterId?: string | null;
+      revisionStage?: RevisionStage | null;
       title: string;
       description?: string;
       priority?: TaskPriority;
@@ -211,6 +259,10 @@ export interface StudyHubRepository {
     profileId: string,
     date: string,
     notes: string
+  ): Promise<DailyRecordBundle>;
+  saveDailyRecordBatch(
+    profileId: string,
+    input: DailyBatchUpdateInput
   ): Promise<DailyRecordBundle>;
 
   // Study Sessions (Timer & History)

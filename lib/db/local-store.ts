@@ -5,26 +5,37 @@ import {
   aggregateStudyByDate,
   buildTermSummaries,
   calculateExamPercentage,
+  emptySubjectNumbers,
   getCurrentAndNextTimetableSlots,
+  getRevisionStageTitleAndDescription,
   isTaskOverdue,
 } from "@/lib/analytics/calculations";
 import { hashPassword, verifyPassword } from "@/lib/auth/session";
 import {
   DEFAULT_DAILY_STUDY_TARGET_MINUTES,
-  DEFAULT_PRACTICE_CATEGORIES,
   DEFAULT_ROUTINE_ACTIVITIES,
   DEFAULT_SUBJECTS,
+  getDefaultPracticeCategoriesForSubject,
   PRELOADED_TIMETABLE,
 } from "@/lib/constants/defaults";
-import { DEFAULT_TIMEZONE, toColomboDateString } from "@/lib/date/colombo";
+import {
+  addDaysToDateString,
+  DEFAULT_TIMEZONE,
+  toColomboDateString,
+} from "@/lib/date/colombo";
 import {
   getMissingDatabaseMessage,
   isReadOnlyServerlessRuntime,
 } from "@/lib/supabase/server";
-import type { AcademicWorkspaceData, StudyHubRepository } from "@/lib/db/repository";
+import type {
+  AcademicWorkspaceData,
+  DailyBatchUpdateInput,
+  StudyHubRepository,
+} from "@/lib/db/repository";
 import type {
   ChapterLearningStatus,
   ChapterRecord,
+  ChapterUnitRecord,
   CreateProfileInput,
   DailyActivityEntryRecord,
   DailyRecordBundle,
@@ -35,6 +46,7 @@ import type {
   NotificationPreferencesRecord,
   PracticeCategoryRecord,
   PushSubscriptionRecord,
+  RevisionStage,
   RoutineActivityTemplate,
   SectionKey,
   SleepRecord,
@@ -82,6 +94,7 @@ interface LocalDatabaseState {
   terms: Array<WithProfile<TermRecord>>;
   termSubjects: Array<WithProfile<TermSubjectRecord>>;
   practiceCategories: Array<WithProfile<PracticeCategoryRecord>>;
+  chapterUnits: Array<WithProfile<ChapterUnitRecord>>;
   chapters: Array<WithProfile<ChapterRecord>>;
   tasks: Array<WithProfile<TaskRecord>>;
   timetableSessions: Array<WithProfile<TimetableSessionRecord>>;
@@ -157,6 +170,7 @@ function createEmptyState(): LocalDatabaseState {
     terms: [],
     termSubjects: [],
     practiceCategories: [],
+    chapterUnits: [],
     chapters: [],
     tasks: [],
     timetableSessions: [],
@@ -179,9 +193,21 @@ function toPublicProfile(row: StoredLocalProfile): UserProfile {
 }
 
 function seedProfileData(state: LocalDatabaseState, profileId: string): void {
-  if (!state.subjects || state.subjects.length === 0) {
-    state.subjects = createDefaultSubjects();
+  const existingSlugs = new Set(state.subjects.map((s) => s.slug));
+  for (const def of DEFAULT_SUBJECTS) {
+    if (!existingSlugs.has(def.slug)) {
+      state.subjects.push({
+        id: crypto.randomUUID(),
+        slug: def.slug,
+        name: def.name,
+        colorHex: def.colorHex,
+        sortOrder: def.sortOrder,
+      });
+    }
   }
+  state.subjects = state.subjects
+    .filter((s) => s.slug !== "combined-mathematics")
+    .sort((a, b) => a.sortOrder - b.sortOrder);
 
   const academicYearId = crypto.randomUUID();
   state.academicYears.push({
@@ -218,23 +244,17 @@ function seedProfileData(state: LocalDatabaseState, profileId: string): void {
         subjectId: subj.id,
       });
 
-      const sectionKeys: SectionKey[] =
-        subj.slug === "combined-mathematics"
-          ? ["pure-mathematics", "applied-mathematics"]
-          : ["main"];
-
-      for (const sectionKey of sectionKeys) {
-        for (const cat of DEFAULT_PRACTICE_CATEGORIES) {
-          state.practiceCategories.push({
-            id: crypto.randomUUID(),
-            profileId,
-            termSubjectId: tsId,
-            sectionKey,
-            name: cat.name,
-            slug: cat.slug,
-            sortOrder: cat.sortOrder,
-          });
-        }
+      const cats = getDefaultPracticeCategoriesForSubject(subj.slug);
+      for (const cat of cats) {
+        state.practiceCategories.push({
+          id: crypto.randomUUID(),
+          profileId,
+          termSubjectId: tsId,
+          sectionKey: "main",
+          name: cat.name,
+          slug: cat.slug,
+          sortOrder: cat.sortOrder,
+        });
       }
     }
   }
@@ -280,10 +300,10 @@ function seedProfileData(state: LocalDatabaseState, profileId: string): void {
 
 function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
   const empty = createEmptyState();
-  return {
+  const state: LocalDatabaseState = {
     subjects:
       Array.isArray(raw.subjects) && raw.subjects.length > 0
-        ? raw.subjects
+        ? [...raw.subjects]
         : empty.subjects,
     profiles: Array.isArray(raw.profiles) ? raw.profiles : [],
     academicYears: Array.isArray(raw.academicYears) ? raw.academicYears : [],
@@ -292,8 +312,22 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
     practiceCategories: Array.isArray(raw.practiceCategories)
       ? raw.practiceCategories
       : [],
-    chapters: Array.isArray(raw.chapters) ? raw.chapters : [],
-    tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
+    chapterUnits: Array.isArray(raw.chapterUnits) ? raw.chapterUnits : [],
+    chapters: Array.isArray(raw.chapters)
+      ? raw.chapters.map((c) => ({
+          ...c,
+          unitId: c.unitId ?? null,
+          parentChapterId: c.parentChapterId ?? null,
+          completedDate: c.completedDate ?? null,
+        }))
+      : [],
+    tasks: Array.isArray(raw.tasks)
+      ? raw.tasks.map((t) => ({
+          ...t,
+          revisionChapterId: t.revisionChapterId ?? null,
+          revisionStage: t.revisionStage ?? null,
+        }))
+      : [],
     timetableSessions: Array.isArray(raw.timetableSessions)
       ? raw.timetableSessions
       : [],
@@ -315,6 +349,111 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
       : [],
     userSettings: Array.isArray(raw.userSettings) ? raw.userSettings : [],
   };
+
+  // Ensure Pure Mathematics & Applied Mathematics subjects exist and migrate any legacy combined-mathematics rows
+  for (const def of DEFAULT_SUBJECTS) {
+    if (!state.subjects.some((s) => s.slug === def.slug)) {
+      state.subjects.push({
+        id: crypto.randomUUID(),
+        slug: def.slug,
+        name: def.name,
+        colorHex: def.colorHex,
+        sortOrder: def.sortOrder,
+      });
+    }
+  }
+  const legacySubj = state.subjects.find(
+    (s) => s.slug === "combined-mathematics"
+  );
+  const pureSubj = state.subjects.find((s) => s.slug === "pure-mathematics")!;
+  const appliedSubj = state.subjects.find(
+    (s) => s.slug === "applied-mathematics"
+  )!;
+
+  if (legacySubj) {
+    const legacyTsRows = state.termSubjects.filter(
+      (ts) => ts.subjectId === legacySubj.id
+    );
+    for (const lts of legacyTsRows) {
+      let pureTs = state.termSubjects.find(
+        (ts) => ts.termId === lts.termId && ts.subjectId === pureSubj.id
+      );
+      if (!pureTs) {
+        pureTs = {
+          id: crypto.randomUUID(),
+          profileId: lts.profileId,
+          termId: lts.termId,
+          subjectId: pureSubj.id,
+        };
+        state.termSubjects.push(pureTs);
+      }
+      let appliedTs = state.termSubjects.find(
+        (ts) => ts.termId === lts.termId && ts.subjectId === appliedSubj.id
+      );
+      if (!appliedTs) {
+        appliedTs = {
+          id: crypto.randomUUID(),
+          profileId: lts.profileId,
+          termId: lts.termId,
+          subjectId: appliedSubj.id,
+        };
+        state.termSubjects.push(appliedTs);
+      }
+
+      for (const ch of state.chapters) {
+        if (ch.termSubjectId === lts.id) {
+          ch.termSubjectId =
+            ch.sectionKey === "applied-mathematics" ? appliedTs.id : pureTs.id;
+          ch.sectionKey = "main";
+        }
+      }
+      for (const cat of state.practiceCategories) {
+        if (cat.termSubjectId === lts.id) {
+          cat.termSubjectId =
+            cat.sectionKey === "applied-mathematics" ? appliedTs.id : pureTs.id;
+          cat.sectionKey = "main";
+          if (cat.slug === "mcq-practice") {
+            cat.slug = "sirs-practice-q";
+            cat.name = "Sir's Practice Q";
+          }
+        }
+      }
+    }
+    for (const t of state.tasks) {
+      if (t.subjectId === legacySubj.id) t.subjectId = pureSubj.id;
+    }
+    for (const s of state.studySessions) {
+      if (s.subjectId === legacySubj.id) s.subjectId = pureSubj.id;
+    }
+    for (const tt of state.timetableSessions) {
+      if (tt.subjectId === legacySubj.id) tt.subjectId = pureSubj.id;
+    }
+    for (const ex of state.exams) {
+      if (ex.subjectId === legacySubj.id) ex.subjectId = pureSubj.id;
+    }
+    for (const d of state.dailyStudyEntries) {
+      if (d.subjectId === legacySubj.id) d.subjectId = pureSubj.id;
+    }
+    state.termSubjects = state.termSubjects.filter(
+      (ts) => ts.subjectId !== legacySubj.id
+    );
+    state.subjects = state.subjects.filter((s) => s.id !== legacySubj.id);
+  }
+
+  for (const cat of state.practiceCategories) {
+    const ts = state.termSubjects.find((item) => item.id === cat.termSubjectId);
+    if (
+      ts &&
+      (ts.subjectId === pureSubj.id || ts.subjectId === appliedSubj.id) &&
+      cat.slug === "mcq-practice"
+    ) {
+      cat.slug = "sirs-practice-q";
+      cat.name = "Sir's Practice Q";
+    }
+  }
+
+  state.subjects.sort((a, b) => a.sortOrder - b.sortOrder);
+  return state;
 }
 
 async function readState(): Promise<LocalDatabaseState> {
@@ -748,11 +887,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       dailyTargetMinutes:
         settings?.dailyStudyTargetMinutes ?? DEFAULT_DAILY_STUDY_TARGET_MINUTES,
       completedSessionsToday: todayStudy?.sessionCount ?? 0,
-      subjectSecondsToday: todayStudy?.bySubject ?? {
-        physics: 0,
-        chemistry: 0,
-        "combined-mathematics": 0,
-      },
+      subjectSecondsToday: todayStudy?.bySubject ?? emptySubjectNumbers(),
       currentSlot,
       nextSlot,
       tasks: enrichedTasks,
@@ -773,6 +908,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       ),
       practiceCategories: state.practiceCategories
         .filter((c) => c.profileId === profileId)
+        .sort((a, b) => a.sortOrder - b.sortOrder),
+      chapterUnits: state.chapterUnits
+        .filter((u) => u.profileId === profileId)
         .sort((a, b) => a.sortOrder - b.sortOrder),
       chapters: state.chapters
         .filter((c) => c.profileId === profileId)
@@ -918,11 +1056,133 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     });
   }
 
+  async createChapterUnit(
+    profileId: string,
+    input: {
+      termSubjectId: string;
+      sectionKey?: SectionKey;
+      name: string;
+      notes?: string;
+    }
+  ): Promise<ChapterUnitRecord> {
+    return mutateState((state) => {
+      const ts = state.termSubjects.find(
+        (item) =>
+          item.id === input.termSubjectId && item.profileId === profileId
+      );
+      if (!ts) throw new Error("Term subject not found.");
+      const sectionKey = input.sectionKey ?? "main";
+      const existing = state.chapterUnits.filter(
+        (u) =>
+          u.profileId === profileId &&
+          u.termSubjectId === input.termSubjectId &&
+          u.sectionKey === sectionKey
+      );
+      const maxOrder = existing.reduce((m, u) => Math.max(m, u.sortOrder), 0);
+      const now = new Date().toISOString();
+      const created: WithProfile<ChapterUnitRecord> = {
+        id: crypto.randomUUID(),
+        profileId,
+        termSubjectId: input.termSubjectId,
+        sectionKey,
+        name: input.name.trim(),
+        notes: input.notes ?? "",
+        sortOrder: maxOrder + 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      state.chapterUnits.push(created);
+      return created;
+    });
+  }
+
+  async updateChapterUnit(
+    profileId: string,
+    id: string,
+    patch: { name?: string; notes?: string; sortOrder?: number }
+  ): Promise<ChapterUnitRecord> {
+    return mutateState((state) => {
+      const unit = state.chapterUnits.find(
+        (u) => u.id === id && u.profileId === profileId
+      );
+      if (!unit) throw new Error("Unit not found.");
+      if (patch.name !== undefined && patch.name.trim()) {
+        unit.name = patch.name.trim();
+      }
+      if (patch.notes !== undefined) unit.notes = patch.notes;
+      if (patch.sortOrder !== undefined) unit.sortOrder = patch.sortOrder;
+      unit.updatedAt = new Date().toISOString();
+      return unit;
+    });
+  }
+
+  async reorderChapterUnits(
+    profileId: string,
+    orderedIds: string[]
+  ): Promise<void> {
+    return mutateState((state) => {
+      const now = new Date().toISOString();
+      orderedIds.forEach((id, index) => {
+        const u = state.chapterUnits.find(
+          (item) => item.id === id && item.profileId === profileId
+        );
+        if (u) {
+          u.sortOrder = index + 1;
+          u.updatedAt = now;
+        }
+      });
+    });
+  }
+
+  async deleteChapterUnit(profileId: string, id: string): Promise<void> {
+    return mutateState((state) => {
+      state.chapterUnits = state.chapterUnits.filter(
+        (u) => !(u.id === id && u.profileId === profileId)
+      );
+      const removedChapterIds = new Set(
+        state.chapters
+          .filter((c) => c.profileId === profileId && c.unitId === id)
+          .map((c) => c.id)
+      );
+      for (const ch of state.chapters) {
+        if (
+          ch.profileId === profileId &&
+          ch.parentChapterId &&
+          removedChapterIds.has(ch.parentChapterId)
+        ) {
+          removedChapterIds.add(ch.id);
+        }
+      }
+      state.chapters = state.chapters.filter(
+        (c) => !(c.profileId === profileId && removedChapterIds.has(c.id))
+      );
+      for (const task of state.tasks) {
+        if (
+          task.profileId === profileId &&
+          task.chapterId &&
+          removedChapterIds.has(task.chapterId)
+        ) {
+          task.chapterId = null;
+        }
+        if (
+          task.profileId === profileId &&
+          task.revisionChapterId &&
+          removedChapterIds.has(task.revisionChapterId)
+        ) {
+          task.revisionChapterId = null;
+          task.revisionStage = null;
+        }
+      }
+    });
+  }
+
   async createChapter(
     profileId: string,
     input: {
       termSubjectId: string;
-      sectionKey: SectionKey;
+      sectionKey?: SectionKey;
+      unitId?: string | null;
+      parentChapterId?: string | null;
       name: string;
       notes?: string;
       targetDate?: string | null;
@@ -935,11 +1195,23 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       );
       if (!ts) throw new Error("Term subject not found.");
 
+      const sectionKey = input.sectionKey ?? "main";
+      let resolvedUnitId = input.unitId ?? null;
+      if (input.parentChapterId) {
+        const parent = state.chapters.find(
+          (c) => c.id === input.parentChapterId && c.profileId === profileId
+        );
+        if (!parent) throw new Error("Parent chapter not found.");
+        resolvedUnitId = resolvedUnitId ?? parent.unitId;
+      }
+
       const existing = state.chapters.filter(
         (c) =>
           c.profileId === profileId &&
           c.termSubjectId === input.termSubjectId &&
-          c.sectionKey === input.sectionKey
+          c.sectionKey === sectionKey &&
+          c.unitId === resolvedUnitId &&
+          c.parentChapterId === (input.parentChapterId ?? null)
       );
       const maxOrder = existing.reduce(
         (max, c) => Math.max(max, c.sortOrder),
@@ -950,9 +1222,12 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         id: crypto.randomUUID(),
         profileId,
         termSubjectId: input.termSubjectId,
-        sectionKey: input.sectionKey,
+        sectionKey,
+        unitId: resolvedUnitId,
+        parentChapterId: input.parentChapterId ?? null,
         name: input.name.trim(),
         learningStatus: "not_started",
+        completedDate: null,
         notes: input.notes ?? "",
         targetDate: input.targetDate ?? null,
         sortOrder: maxOrder + 1,
@@ -969,8 +1244,11 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     profileId: string,
     id: string,
     patch: {
+      unitId?: string | null;
+      parentChapterId?: string | null;
       name?: string;
       learningStatus?: ChapterLearningStatus;
+      completedDate?: string | null;
       notes?: string;
       targetDate?: string | null;
       sortOrder?: number;
@@ -983,11 +1261,19 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       );
       if (!ch) throw new Error("Chapter not found.");
 
+      const prevStatus = ch.learningStatus;
+      if (patch.unitId !== undefined) ch.unitId = patch.unitId;
+      if (patch.parentChapterId !== undefined) {
+        ch.parentChapterId = patch.parentChapterId;
+      }
       if (patch.name !== undefined && patch.name.trim()) {
         ch.name = patch.name.trim();
       }
       if (patch.learningStatus !== undefined) {
         ch.learningStatus = patch.learningStatus;
+      }
+      if (patch.completedDate !== undefined) {
+        ch.completedDate = patch.completedDate;
       }
       if (patch.notes !== undefined) {
         ch.notes = patch.notes;
@@ -998,16 +1284,70 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       if (patch.sortOrder !== undefined) {
         ch.sortOrder = patch.sortOrder;
       }
+      const ts = state.termSubjects.find(
+        (t) => t.id === ch.termSubjectId && t.profileId === profileId
+      );
       if (patch.categoryCompletions !== undefined) {
         ch.categoryCompletions = patch.categoryCompletions;
         const anyChecked = Object.values(patch.categoryCompletions).some(Boolean);
-        if (anyChecked) {
-          const ts = state.termSubjects.find(
-            (t) => t.id === ch.termSubjectId && t.profileId === profileId
-          );
-          if (ts) activateTermIfNeeded(state, profileId, ts.termId);
+        if (anyChecked && ts) {
+          activateTermIfNeeded(state, profileId, ts.termId);
         }
       }
+
+      // 3-4-7 Spaced Repetition Method: Completing a chapter schedules Stage 1 (+3 days)
+      if (ch.learningStatus === "completed") {
+        const compDate =
+          patch.completedDate || ch.completedDate || toColomboDateString();
+        ch.completedDate = compDate;
+        if (ts) {
+          activateTermIfNeeded(state, profileId, ts.termId);
+          const existingRev1 = state.tasks.find(
+            (t) =>
+              t.profileId === profileId &&
+              t.revisionChapterId === ch.id &&
+              t.revisionStage === 1
+          );
+          const { title, description, offsetDays } =
+            getRevisionStageTitleAndDescription(1, ch.name, compDate);
+          const rev1Due = addDaysToDateString(compDate, offsetDays);
+
+          if (!existingRev1) {
+            const now = new Date().toISOString();
+            state.tasks.push({
+              id: crypto.randomUUID(),
+              profileId,
+              termId: ts.termId,
+              subjectId: ts.subjectId,
+              chapterId: ch.id,
+              practiceCategoryId: null,
+              revisionChapterId: ch.id,
+              revisionStage: 1,
+              title,
+              description,
+              priority: "high",
+              dueDate: rev1Due,
+              status: "not_started",
+              completedAt: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          } else if (
+            patch.completedDate &&
+            existingRev1.status !== "completed"
+          ) {
+            existingRev1.dueDate = rev1Due;
+            existingRev1.description = description;
+            existingRev1.updatedAt = new Date().toISOString();
+          }
+        }
+      } else if (
+        prevStatus === "completed" &&
+        patch.completedDate === null
+      ) {
+        ch.completedDate = null;
+      }
+
       ch.updatedAt = new Date().toISOString();
       return ch;
     });
@@ -1032,11 +1372,29 @@ export class LocalStudyHubRepository implements StudyHubRepository {
 
   async deleteChapter(profileId: string, id: string): Promise<void> {
     return mutateState((state) => {
+      const toRemove = new Set<string>([id]);
+      for (const c of state.chapters) {
+        if (c.profileId === profileId && c.parentChapterId === id) {
+          toRemove.add(c.id);
+        }
+      }
       state.chapters = state.chapters.filter(
-        (c) => !(c.id === id && c.profileId === profileId)
+        (c) => !(c.profileId === profileId && toRemove.has(c.id))
+      );
+      state.tasks = state.tasks.filter(
+        (t) =>
+          !(
+            t.profileId === profileId &&
+            t.revisionChapterId &&
+            toRemove.has(t.revisionChapterId)
+          )
       );
       for (const task of state.tasks) {
-        if (task.profileId === profileId && task.chapterId === id) {
+        if (
+          task.profileId === profileId &&
+          task.chapterId &&
+          toRemove.has(task.chapterId)
+        ) {
           task.chapterId = null;
         }
       }
@@ -1057,6 +1415,8 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       subjectId: string;
       chapterId?: string | null;
       practiceCategoryId?: string | null;
+      revisionChapterId?: string | null;
+      revisionStage?: RevisionStage | null;
       title: string;
       description?: string;
       priority?: TaskPriority;
@@ -1074,6 +1434,8 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         subjectId: input.subjectId,
         chapterId: input.chapterId ?? null,
         practiceCategoryId: input.practiceCategoryId ?? null,
+        revisionChapterId: input.revisionChapterId ?? null,
+        revisionStage: input.revisionStage ?? null,
         title: input.title.trim(),
         description: input.description ?? "",
         priority: input.priority ?? "medium",
@@ -1114,6 +1476,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       );
       if (!task) throw new Error("Task not found.");
 
+      const prevStatus = task.status;
       if (patch.termId !== undefined) task.termId = patch.termId;
       if (patch.subjectId !== undefined) task.subjectId = patch.subjectId;
       if (patch.chapterId !== undefined) task.chapterId = patch.chapterId;
@@ -1132,6 +1495,51 @@ export class LocalStudyHubRepository implements StudyHubRepository {
           patch.status === "completed" ? new Date().toISOString() : null;
         if (patch.status === "in_progress" || patch.status === "completed") {
           activateTermIfNeeded(state, profileId, task.termId);
+        }
+
+        // 3-4-7 Spaced Repetition Method:
+        // Completing Stage 1 schedules Stage 2 (+4 days); completing Stage 2 schedules Stage 3 (+7 days).
+        if (
+          patch.status === "completed" &&
+          prevStatus !== "completed" &&
+          task.revisionChapterId &&
+          (task.revisionStage === 1 || task.revisionStage === 2)
+        ) {
+          const nextStage = (task.revisionStage + 1) as 2 | 3;
+          const alreadyExists = state.tasks.some(
+            (t) =>
+              t.profileId === profileId &&
+              t.revisionChapterId === task.revisionChapterId &&
+              t.revisionStage === nextStage
+          );
+          if (!alreadyExists) {
+            const revChapter = state.chapters.find(
+              (c) => c.id === task.revisionChapterId && c.profileId === profileId
+            );
+            const chName = revChapter?.name ?? task.title.replace(/^3-4-7 Revision #\d+ \(Day \+\d+\):\s*/, "");
+            const today = toColomboDateString();
+            const { title, description, offsetDays } =
+              getRevisionStageTitleAndDescription(nextStage, chName, today);
+            const now = new Date().toISOString();
+            state.tasks.push({
+              id: crypto.randomUUID(),
+              profileId,
+              termId: task.termId,
+              subjectId: task.subjectId,
+              chapterId: task.revisionChapterId,
+              practiceCategoryId: null,
+              revisionChapterId: task.revisionChapterId,
+              revisionStage: nextStage,
+              title,
+              description,
+              priority: "high",
+              dueDate: addDaysToDateString(today, offsetDays),
+              status: "not_started",
+              completedAt: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
         }
       }
       task.updatedAt = new Date().toISOString();
@@ -1416,6 +1824,109 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     return mutateState((state) => {
       const row = ensureDailyRecordRow(state, profileId, date);
       row.notes = notes;
+      row.updatedAt = new Date().toISOString();
+      return buildDailyBundle(state, profileId, row);
+    });
+  }
+
+  async saveDailyRecordBatch(
+    profileId: string,
+    input: DailyBatchUpdateInput
+  ): Promise<DailyRecordBundle> {
+    return mutateState((state) => {
+      const row = ensureDailyRecordRow(state, profileId, input.date);
+      const settings = getProfileSettings(state, profileId);
+
+      for (const act of input.activities ?? []) {
+        let entry = state.dailyActivities.find(
+          (a) =>
+            a.profileId === profileId &&
+            a.dailyRecordId === row.id &&
+            a.activityKey === act.activityKey
+        );
+        if (!entry) {
+          const tpl = settings.routineActivities.find(
+            (r) => r.key === act.activityKey
+          );
+          entry = {
+            id: crypto.randomUUID(),
+            profileId,
+            dailyRecordId: row.id,
+            activityKey: act.activityKey,
+            activityLabel: tpl?.label ?? act.activityKey,
+            sortOrder: tpl?.sortOrder ?? 99,
+            isTimeEntry: tpl?.isTimeEntry ?? false,
+            completed: false,
+            actualTime: "",
+            durationMinutes: null,
+            notes: "",
+          };
+          state.dailyActivities.push(entry);
+        }
+        if (act.completed !== undefined) entry.completed = act.completed;
+        if (act.actualTime !== undefined) entry.actualTime = act.actualTime;
+      }
+
+      for (const ms of input.manualStudy ?? []) {
+        let entry = state.dailyStudyEntries.find(
+          (e) =>
+            e.profileId === profileId &&
+            e.dailyRecordId === row.id &&
+            e.subjectId === ms.subjectId &&
+            e.category === ms.category
+        );
+        if (!entry) {
+          entry = {
+            id: crypto.randomUUID(),
+            profileId,
+            dailyRecordId: row.id,
+            subjectId: ms.subjectId,
+            category: ms.category,
+            durationMinutes: Math.max(0, Math.round(ms.durationMinutes)),
+            notes: "",
+          };
+          state.dailyStudyEntries.push(entry);
+        } else {
+          entry.durationMinutes = Math.max(0, Math.round(ms.durationMinutes));
+        }
+      }
+
+      if (input.sleep) {
+        let sleep = state.sleepRecords.find(
+          (s) => s.profileId === profileId && s.dailyRecordId === row.id
+        );
+        if (!sleep) {
+          sleep = {
+            id: crypto.randomUUID(),
+            profileId,
+            dailyRecordId: row.id,
+            eveningSleepMinutes: 0,
+            nightSleepMinutes: 0,
+            sleepingTime: "",
+            notes: "",
+          };
+          state.sleepRecords.push(sleep);
+        }
+        if (input.sleep.eveningSleepMinutes !== undefined) {
+          sleep.eveningSleepMinutes = Math.max(
+            0,
+            Math.round(input.sleep.eveningSleepMinutes)
+          );
+        }
+        if (input.sleep.nightSleepMinutes !== undefined) {
+          sleep.nightSleepMinutes = Math.max(
+            0,
+            Math.round(input.sleep.nightSleepMinutes)
+          );
+        }
+        if (input.sleep.sleepingTime !== undefined) {
+          sleep.sleepingTime = input.sleep.sleepingTime;
+        }
+      }
+
+      if (input.notes !== undefined) {
+        row.notes = input.notes;
+      }
       row.updatedAt = new Date().toISOString();
       return buildDailyBundle(state, profileId, row);
     });
@@ -1757,6 +2268,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       practiceCategories: state.practiceCategories.filter(
         (c) => c.profileId === profileId
       ),
+      chapterUnits: state.chapterUnits.filter((u) => u.profileId === profileId),
       chapters: state.chapters.filter((c) => c.profileId === profileId),
       tasks: state.tasks.filter((t) => t.profileId === profileId),
       timetableSessions: state.timetableSessions.filter(

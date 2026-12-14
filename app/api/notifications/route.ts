@@ -44,10 +44,13 @@ export async function GET() {
     if (preferences.overdueTaskNotifications) {
       for (const task of workspace.tasks) {
         if (isTaskOverdue(task, today)) {
+          const isRev = Boolean(task.revisionChapterId && task.revisionStage);
           reminders.push({
             id: `overdue-${task.id}`,
             kind: "overdue_task",
-            title: `Overdue: ${task.title}`,
+            title: isRev
+              ? `Missed 3-4-7 Revision #${task.revisionStage}: ${task.title}`
+              : `Overdue: ${task.title}`,
             detail: `${subjMap.get(task.subjectId) ?? "Subject"} · Due ${task.dueDate}`,
             severity: "urgent",
             href: "/tasks?filter=overdue",
@@ -64,16 +67,25 @@ export async function GET() {
           task.dueDate >= today &&
           task.dueDate <= inThreeDays
         ) {
+          const isRev = Boolean(task.revisionChapterId && task.revisionStage);
           reminders.push({
             id: `pending-${task.id}`,
             kind: "pending_task",
-            title:
-              task.dueDate === today
+            title: isRev
+              ? task.dueDate === today
+                ? `3-4-7 Revision Due Today (#${task.revisionStage}): ${task.title}`
+                : `Upcoming 3-4-7 Revision (#${task.revisionStage}): ${task.title}`
+              : task.dueDate === today
                 ? `Due Today: ${task.title}`
                 : `Upcoming Task: ${task.title}`,
             detail: `${subjMap.get(task.subjectId) ?? "Subject"} · Due ${task.dueDate}`,
-            severity: task.dueDate === today ? "warning" : "info",
-            href: "/tasks",
+            severity:
+              task.dueDate === today
+                ? isRev
+                  ? "urgent"
+                  : "warning"
+                : "info",
+            href: task.dueDate === today ? "/tasks?filter=today" : "/tasks",
           });
         }
       }

@@ -2,7 +2,7 @@ import type {
   RoutineActivityTemplate,
   TimetableActivityType,
 } from "@/types";
-import type { SubjectSlug } from "@/lib/constants/subjects";
+import { isMathsSubjectSlug, type ActiveSubjectSlug } from "@/lib/constants/subjects";
 
 export const DEFAULT_DAILY_STUDY_TARGET_MINUTES = 360; // 6 hours default
 
@@ -29,8 +29,23 @@ export const DEFAULT_PRACTICE_CATEGORIES = [
   { slug: "mcq-practice", name: "MCQ Practice", sortOrder: 5 },
 ] as const;
 
+export function getDefaultPracticeCategoriesForSubject(slug: string) {
+  const isMaths = isMathsSubjectSlug(slug);
+  return [
+    { slug: "theory", name: "Theory", sortOrder: 1 },
+    { slug: "teacher-questions", name: "Teacher Questions", sortOrder: 2 },
+    { slug: "past-papers", name: "Past Papers", sortOrder: 3 },
+    { slug: "term-papers", name: "Term Papers", sortOrder: 4 },
+    {
+      slug: isMaths ? "sirs-practice-q" : "mcq-practice",
+      name: isMaths ? "Sir's Practice Q" : "MCQ Practice",
+      sortOrder: 5,
+    },
+  ];
+}
+
 export const DEFAULT_SUBJECTS: Array<{
-  slug: SubjectSlug;
+  slug: ActiveSubjectSlug;
   name: string;
   colorHex: string;
   sortOrder: number;
@@ -38,10 +53,16 @@ export const DEFAULT_SUBJECTS: Array<{
   { slug: "physics", name: "Physics", colorHex: "#3b82f6", sortOrder: 1 },
   { slug: "chemistry", name: "Chemistry", colorHex: "#10b981", sortOrder: 2 },
   {
-    slug: "combined-mathematics",
-    name: "Combined Mathematics",
+    slug: "pure-mathematics",
+    name: "Pure Mathematics",
     colorHex: "#8b5cf6",
     sortOrder: 3,
+  },
+  {
+    slug: "applied-mathematics",
+    name: "Applied Mathematics",
+    colorHex: "#ec4899",
+    sortOrder: 4,
   },
 ];
 
@@ -124,4 +145,3 @@ export const PRELOADED_TIMETABLE: PreloadedTimetableTemplate[] = [
     WEEKEND_SLOTS.map((slot) => ({ ...slot, dayOfWeek }))
   ),
 ];
-

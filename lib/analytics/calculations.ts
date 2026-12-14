@@ -6,7 +6,7 @@ import {
   splitSessionByColomboDate,
   toColomboDateString,
 } from "@/lib/date/colombo";
-import type { SubjectSlug } from "@/lib/constants/subjects";
+import { ACTIVE_SUBJECT_SLUGS, type SubjectSlug } from "@/lib/constants/subjects";
 import type {
   ChapterRecord,
   DailyRecordBundle,
@@ -22,6 +22,42 @@ import type {
   TimetableSessionRecord,
   TimetableSlotSummary,
 } from "@/types";
+
+export function emptySubjectNumbers(): Record<SubjectSlug, number> {
+  return {
+    physics: 0,
+    chemistry: 0,
+    "pure-mathematics": 0,
+    "applied-mathematics": 0,
+    "combined-mathematics": 0,
+  };
+}
+
+export function getRevisionStageTitleAndDescription(
+  stage: 1 | 2 | 3,
+  chapterName: string,
+  baseDate: string
+): { title: string; description: string; offsetDays: number } {
+  if (stage === 1) {
+    return {
+      title: `3-4-7 Revision #1 (Day +3): ${chapterName}`,
+      description: `1st revision of "${chapterName}" — 3 days after finishing on ${baseDate}. Revise this chapter completely.`,
+      offsetDays: 3,
+    };
+  }
+  if (stage === 2) {
+    return {
+      title: `3-4-7 Revision #2 (Day +4): ${chapterName}`,
+      description: `2nd revision of "${chapterName}" — 4 days after completing Revision #1 on ${baseDate}.`,
+      offsetDays: 4,
+    };
+  }
+  return {
+    title: `3-4-7 Revision #3 (Day +7): ${chapterName}`,
+    description: `3rd revision of "${chapterName}" — 7 days after completing Revision #2 on ${baseDate}.`,
+    offsetDays: 7,
+  };
+}
 
 export function isTaskOverdue(task: TaskRecord, todayDate: string): boolean {
   if (task.status === "completed") return false;
@@ -49,7 +85,6 @@ export function calculateChapterProgress(
   const totalUnits = catTotal + taskTotal;
   if (totalUnits === 0) return 0;
 
-  // If no tasks exist yet and 0 categories are checked, progress is 0.
   const doneUnits = catDone + taskDone;
   return Math.round((doneUnits / totalUnits) * 100);
 }
@@ -96,6 +131,11 @@ export function buildTermSummaries(params: {
     todayDate,
   } = params;
 
+  const activeSubjects = subjects.filter((s) =>
+    ACTIVE_SUBJECT_SLUGS.includes(s.slug as (typeof ACTIVE_SUBJECT_SLUGS)[number])
+  );
+  const scoredSubjects = activeSubjects.length > 0 ? activeSubjects : subjects;
+
   return [...terms]
     .sort((a, b) => a.termNumber - b.termNumber)
     .map((term) => {
@@ -113,8 +153,7 @@ export function buildTermSummaries(params: {
         isTaskOverdue(t, todayDate)
       ).length;
 
-      // Average across the 3 main subjects (0% for subjects with no chapters)
-      const subjectProgresses = subjects.map((subj) => {
+      const subjectProgresses = scoredSubjects.map((subj) => {
         const ts = tSubjects.find((item) => item.subjectId === subj.id);
         if (!ts) return 0;
         const tsChapters = termChapters.filter(
@@ -127,9 +166,9 @@ export function buildTermSummaries(params: {
       const hasAnyWork = termChapters.length > 0 || termTasks.length > 0;
       let progressPercent = 0;
       if (hasAnyWork) {
-        if (termChapters.length > 0 && subjects.length > 0) {
+        if (termChapters.length > 0 && scoredSubjects.length > 0) {
           progressPercent = Math.round(
-            subjectProgresses.reduce((a, b) => a + b, 0) / subjects.length
+            subjectProgresses.reduce((a, b) => a + b, 0) / scoredSubjects.length
           );
         } else if (termTasks.length > 0) {
           progressPercent = Math.round(
@@ -203,7 +242,6 @@ export function getCurrentAndNextTimetableSlots(params: {
     chapterName: slot.chapterId ? (chapterMap.get(slot.chapterId) ?? null) : null,
   });
 
-  // Check if an overnight slot from yesterday is currently running past midnight
   const yesterdayOvernight = sessions.find((s) => {
     if (s.dayOfWeek !== prevDow) return false;
     const start = parseHhMmToMinutes(s.startTime);
@@ -228,7 +266,6 @@ export function getCurrentAndNextTimetableSlots(params: {
         if (end > start) {
           return nowMinutes >= start && nowMinutes < end;
         }
-        // Overnight slot starting today (e.g., 22:00 -> 00:30)
         return nowMinutes >= start;
       }) ?? null;
   }
@@ -293,11 +330,7 @@ export function aggregateStudyByDate(params: {
         totalSeconds: 0,
         timerSeconds: 0,
         manualSeconds: 0,
-        bySubject: {
-          physics: 0,
-          chemistry: 0,
-          "combined-mathematics": 0,
-        },
+        bySubject: emptySubjectNumbers(),
         byCategory: {
           mcq: 0,
           structure: 0,
@@ -309,6 +342,13 @@ export function aggregateStudyByDate(params: {
       map.set(date, entry);
     }
     return entry;
+  };
+
+  const addSubjectSeconds = (day: DailyStudyBreakdown, slug: SubjectSlug, sec: number) => {
+    day.bySubject[slug] = (day.bySubject[slug] ?? 0) + sec;
+    if (slug === "pure-mathematics" || slug === "applied-mathematics") {
+      day.bySubject["combined-mathematics"] += sec;
+    }
   };
 
   for (const session of sessions) {
@@ -331,7 +371,7 @@ export function aggregateStudyByDate(params: {
         day.manualSeconds += seg.seconds;
       }
       if (subj) {
-        day.bySubject[subj.slug] += seg.seconds;
+        addSubjectSeconds(day, subj.slug, seg.seconds);
       }
       day.byCategory[session.category] += seg.seconds;
       if (!countedDatesForSession.has(seg.date)) {
@@ -349,7 +389,7 @@ export function aggregateStudyByDate(params: {
     day.totalSeconds += sec;
     day.manualSeconds += sec;
     if (subj) {
-      day.bySubject[subj.slug] += sec;
+      addSubjectSeconds(day, subj.slug, sec);
     }
     day.byCategory[manual.category] += sec;
   }
@@ -376,11 +416,7 @@ export function computeWeeklyTrackerMetrics(params: {
   const bundleMap = new Map(dailyBundles.map((b) => [b.recordDate, b]));
 
   let totalSeconds = 0;
-  const subjectSeconds: Record<SubjectSlug, number> = {
-    physics: 0,
-    chemistry: 0,
-    "combined-mathematics": 0,
-  };
+  const subjectSeconds = emptySubjectNumbers();
   let routineTotalSlots = 0;
   let routineCompletedSlots = 0;
   let totalSleepMinutes = 0;
@@ -391,6 +427,8 @@ export function computeWeeklyTrackerMetrics(params: {
       totalSeconds += dayStudy.totalSeconds;
       subjectSeconds.physics += dayStudy.bySubject.physics;
       subjectSeconds.chemistry += dayStudy.bySubject.chemistry;
+      subjectSeconds["pure-mathematics"] += dayStudy.bySubject["pure-mathematics"];
+      subjectSeconds["applied-mathematics"] += dayStudy.bySubject["applied-mathematics"];
       subjectSeconds["combined-mathematics"] +=
         dayStudy.bySubject["combined-mathematics"];
     }
@@ -415,6 +453,10 @@ export function computeWeeklyTrackerMetrics(params: {
     hoursBySubject: {
       physics: Number((subjectSeconds.physics / 3600).toFixed(2)),
       chemistry: Number((subjectSeconds.chemistry / 3600).toFixed(2)),
+      "pure-mathematics": Number((subjectSeconds["pure-mathematics"] / 3600).toFixed(2)),
+      "applied-mathematics": Number(
+        (subjectSeconds["applied-mathematics"] / 3600).toFixed(2)
+      ),
       "combined-mathematics": Number(
         (subjectSeconds["combined-mathematics"] / 3600).toFixed(2)
       ),
@@ -443,6 +485,8 @@ export interface DateRangeAnalyticsResult {
     totalHours: number;
     physics: number;
     chemistry: number;
+    pureMaths: number;
+    appliedMaths: number;
     combinedMaths: number;
   }>;
 }
@@ -465,11 +509,7 @@ export function computeDateRangeAnalytics(params: {
   let totalSeconds = 0;
   let sessionCount = 0;
   let activeDaysCount = 0;
-  const subSec: Record<SubjectSlug, number> = {
-    physics: 0,
-    chemistry: 0,
-    "combined-mathematics": 0,
-  };
+  const subSec = emptySubjectNumbers();
   const catSec: Record<StudyCategory, number> = {
     mcq: 0,
     structure: 0,
@@ -485,6 +525,8 @@ export function computeDateRangeAnalytics(params: {
       sessionCount += d.sessionCount;
       subSec.physics += d.bySubject.physics;
       subSec.chemistry += d.bySubject.chemistry;
+      subSec["pure-mathematics"] += d.bySubject["pure-mathematics"];
+      subSec["applied-mathematics"] += d.bySubject["applied-mathematics"];
       subSec["combined-mathematics"] += d.bySubject["combined-mathematics"];
       catSec.mcq += d.byCategory.mcq;
       catSec.structure += d.byCategory.structure;
@@ -498,6 +540,12 @@ export function computeDateRangeAnalytics(params: {
       totalHours: d ? Number((d.totalSeconds / 3600).toFixed(2)) : 0,
       physics: d ? Number((d.bySubject.physics / 3600).toFixed(2)) : 0,
       chemistry: d ? Number((d.bySubject.chemistry / 3600).toFixed(2)) : 0,
+      pureMaths: d
+        ? Number((d.bySubject["pure-mathematics"] / 3600).toFixed(2))
+        : 0,
+      appliedMaths: d
+        ? Number((d.bySubject["applied-mathematics"] / 3600).toFixed(2))
+        : 0,
       combinedMaths: d
         ? Number((d.bySubject["combined-mathematics"] / 3600).toFixed(2))
         : 0,
@@ -516,6 +564,10 @@ export function computeDateRangeAnalytics(params: {
     bySubject: {
       physics: Number((subSec.physics / 3600).toFixed(2)),
       chemistry: Number((subSec.chemistry / 3600).toFixed(2)),
+      "pure-mathematics": Number((subSec["pure-mathematics"] / 3600).toFixed(2)),
+      "applied-mathematics": Number(
+        (subSec["applied-mathematics"] / 3600).toFixed(2)
+      ),
       "combined-mathematics": Number(
         (subSec["combined-mathematics"] / 3600).toFixed(2)
       ),
@@ -602,4 +654,3 @@ export function calculateExamPercentage(
   }
   return Number(((marksObtained / totalMarks) * 100).toFixed(2));
 }
-

@@ -19,7 +19,7 @@ import {
   formatMinutesAsHours,
 } from "@/components/shared/UI";
 import {
-  STUDY_CATEGORIES,
+  getStudyCategoriesForSubject,
   SUBJECTS,
   type SubjectSlug,
 } from "@/lib/constants/subjects";
@@ -49,27 +49,84 @@ export function DailyTrackerView() {
     toColomboDateString()
   );
   const [tab, setTab] = useState<"daily" | "weekly">("daily");
-  const [data, setData] = useState<DailyTrackerApiResponse | null>(null);
+  const [data, setData] = useState<DailyRecordBundle | null>(null);
+  const [fullResponse, setFullResponse] = useState<DailyTrackerApiResponse | null>(
+    null
+  );
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [savingMsg, setSavingMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+
+  // Controlled drafts so clicking Save always flushes mobile/desktop edits reliably
+  const [routineChecks, setRoutineChecks] = useState<Record<string, boolean>>({});
+  const [routineTimes, setRoutineTimes] = useState<Record<string, string>>({});
+  const [manualStudyDrafts, setManualStudyDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [eveningSleepDraft, setEveningSleepDraft] = useState("0");
+  const [nightSleepDraft, setNightSleepDraft] = useState("0");
+  const [sleepingTimeDraft, setSleepingTimeDraft] = useState("");
   const [notesDraft, setNotesDraft] = useState("");
 
-  const loadData = useCallback(async (targetDate: string) => {
-    setLoading(true);
-    try {
-      const res = await fetch(
-        `/api/daily-tracker?date=${encodeURIComponent(targetDate)}&weekAnchor=${encodeURIComponent(targetDate)}`,
-        { cache: "no-store" }
-      );
-      if (res.ok) {
-        const json = (await res.json()) as DailyTrackerApiResponse;
-        setData(json);
-        setNotesDraft(json.daily.notes ?? "");
+  const syncDraftsFromBundle = useCallback(
+    (bundle: DailyRecordBundle, subjectsList: SubjectRecord[]) => {
+      const checks: Record<string, boolean> = {};
+      const times: Record<string, string> = {};
+      for (const act of bundle.activities) {
+        checks[act.activityKey] = act.completed;
+        times[act.activityKey] = act.actualTime ?? "";
       }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      setRoutineChecks(checks);
+      setRoutineTimes(times);
+
+      const studyDrafts: Record<string, string> = {};
+      for (const subj of subjectsList) {
+        for (const cat of getStudyCategoriesForSubject(subj.slug)) {
+          const found = bundle.manualStudyEntries.find(
+            (e) => e.subjectId === subj.id && e.category === cat.key
+          );
+          studyDrafts[`${subj.id}:${cat.key}`] = String(
+            found?.durationMinutes ?? 0
+          );
+        }
+      }
+      setManualStudyDrafts(studyDrafts);
+      setEveningSleepDraft(String(bundle.sleep.eveningSleepMinutes ?? 0));
+      setNightSleepDraft(String(bundle.sleep.nightSleepMinutes ?? 0));
+      setSleepingTimeDraft(bundle.sleep.sleepingTime ?? "");
+      setNotesDraft(bundle.notes ?? "");
+    },
+    []
+  );
+
+  const loadData = useCallback(
+    async (targetDate: string) => {
+      setLoading(true);
+      try {
+        const res = await fetch(
+          `/api/daily-tracker?date=${encodeURIComponent(targetDate)}&weekAnchor=${encodeURIComponent(targetDate)}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || "Failed to load daily record.");
+        }
+        const json = (await res.json()) as DailyTrackerApiResponse;
+        setFullResponse(json);
+        setData(json.daily);
+        syncDraftsFromBundle(json.daily, json.subjects);
+        setErrorMsg("");
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to load daily record."
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [syncDraftsFromBundle]
+  );
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -78,28 +135,101 @@ export function DailyTrackerView() {
     return () => clearTimeout(id);
   }, [selectedDate, loadData]);
 
-  const flashSaved = () => {
-    setSavingMsg("Saved");
-    setTimeout(() => setSavingMsg(""), 1500);
+  const flashSaved = (msg = "Saved to database") => {
+    setErrorMsg("");
+    setSavingMsg(msg);
+    window.setTimeout(() => setSavingMsg(""), 2200);
   };
 
   const patchDaily = async (payload: Record<string, unknown>) => {
-    const res = await fetch("/api/daily-tracker", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
+    setErrorMsg("");
+    try {
+      const res = await fetch("/api/daily-tracker", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || "Failed to save daily record.");
+      }
       flashSaved();
       await loadData(selectedDate);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not save daily record."
+      );
     }
   };
 
-  const daily = data?.daily;
-  const subjects = data?.subjects ?? [];
+  const handleSaveAllDaily = async () => {
+    if (!data || !fullResponse) return;
+    setSaving(true);
+    setErrorMsg("");
+    try {
+      const activities = data.activities.map((act) => ({
+        activityKey: act.activityKey,
+        completed: routineChecks[act.activityKey] ?? act.completed,
+        actualTime: routineTimes[act.activityKey] ?? act.actualTime,
+      }));
+
+      const manualStudy: Array<{
+        subjectId: string;
+        category: StudyCategory;
+        durationMinutes: number;
+      }> = [];
+      for (const subj of fullResponse.subjects) {
+        for (const cat of getStudyCategoriesForSubject(subj.slug)) {
+          const raw = manualStudyDrafts[`${subj.id}:${cat.key}`] ?? "0";
+          manualStudy.push({
+            subjectId: subj.id,
+            category: cat.key,
+            durationMinutes: Math.max(0, Math.round(Number(raw) || 0)),
+          });
+        }
+      }
+
+      const res = await fetch("/api/daily-tracker", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "batch",
+          date: selectedDate,
+          activities,
+          manualStudy,
+          sleep: {
+            eveningSleepMinutes: Math.max(
+              0,
+              Math.round(Number(eveningSleepDraft) || 0)
+            ),
+            nightSleepMinutes: Math.max(
+              0,
+              Math.round(Number(nightSleepDraft) || 0)
+            ),
+            sleepingTime: sleepingTimeDraft,
+          },
+          notes: notesDraft,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || "Failed to save daily record.");
+      }
+      flashSaved("All daily data permanently saved!");
+      await loadData(selectedDate);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to save daily record."
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const daily = data;
+  const subjects = fullResponse?.subjects ?? [];
   const todayColombo = toColomboDateString();
 
-  // Compute daily totals (timer + manual, never double counted)
   const getSubjectTotals = (subjectId: string) => {
     const timerCats = daily?.timerSecondsBySubjectCategory[subjectId] ?? {
       mcq: 0,
@@ -107,19 +237,24 @@ export function DailyTrackerView() {
       essay: 0,
       theory: 0,
     };
-    const manualRows = (daily?.manualStudyEntries ?? []).filter(
-      (e) => e.subjectId === subjectId
-    );
     const manualByCat: Record<StudyCategory, number> = {
-      mcq: 0,
-      structure: 0,
-      essay: 0,
-      theory: 0,
+      mcq: Math.max(
+        0,
+        Math.round(Number(manualStudyDrafts[`${subjectId}:mcq`] ?? 0) || 0)
+      ),
+      structure: Math.max(
+        0,
+        Math.round(Number(manualStudyDrafts[`${subjectId}:structure`] ?? 0) || 0)
+      ),
+      essay: Math.max(
+        0,
+        Math.round(Number(manualStudyDrafts[`${subjectId}:essay`] ?? 0) || 0)
+      ),
+      theory: Math.max(
+        0,
+        Math.round(Number(manualStudyDrafts[`${subjectId}:theory`] ?? 0) || 0)
+      ),
     };
-    for (const row of manualRows) {
-      manualByCat[row.category] = row.durationMinutes;
-    }
-
     const totalTimerSec =
       timerCats.mcq + timerCats.structure + timerCats.essay + timerCats.theory;
     const totalManualMin =
@@ -127,14 +262,12 @@ export function DailyTrackerView() {
       manualByCat.structure +
       manualByCat.essay +
       manualByCat.theory;
-    const combinedSeconds = totalTimerSec + totalManualMin * 60;
-
     return {
       timerCats,
       manualByCat,
       totalTimerSec,
       totalManualMin,
-      combinedSeconds,
+      combinedSeconds: totalTimerSec + totalManualMin * 60,
     };
   };
 
@@ -147,7 +280,7 @@ export function DailyTrackerView() {
     (a) => !a.isTimeEntry
   );
   const completedActivities = checkableActivities.filter(
-    (a) => a.completed
+    (a) => routineChecks[a.activityKey] ?? a.completed
   ).length;
   const routinePct =
     checkableActivities.length > 0
@@ -155,38 +288,53 @@ export function DailyTrackerView() {
       : 0;
 
   const totalSleepMinutes =
-    (daily?.sleep.nightSleepMinutes ?? 0) +
-    (daily?.sleep.eveningSleepMinutes ?? 0);
+    Math.max(0, Math.round(Number(eveningSleepDraft) || 0)) +
+    Math.max(0, Math.round(Number(nightSleepDraft) || 0));
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Daily Life & Study Tracker"
-        subtitle="Permanent digital daily record book — every calendar date is preserved independently."
+        subtitle="Permanent daily record book preserved separately for every calendar date in Asia/Colombo."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {savingMsg && (
-              <span className="rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs font-medium text-emerald-400">
+              <span className="rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                 {savingMsg}
               </span>
             )}
+            {tab === "daily" && daily && (
+              <button
+                type="button"
+                onClick={handleSaveAllDaily}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saving ? "Saving..." : "Save Daily Record"}</span>
+              </button>
+            )}
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
               <button
+                type="button"
                 onClick={() => setTab("daily")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${tab === "daily"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  tab === "daily"
                     ? "bg-blue-600 text-white"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
+                    : "text-[var(--text-secondary)]"
+                }`}
               >
                 <BookOpenCheck className="h-3.5 w-3.5" />
                 <span>Daily Sheet</span>
               </button>
               <button
+                type="button"
                 onClick={() => setTab("weekly")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${tab === "weekly"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  tab === "weekly"
                     ? "bg-blue-600 text-white"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
+                    : "text-[var(--text-secondary)]"
+                }`}
               >
                 <Table2 className="h-3.5 w-3.5" />
                 <span>7-Day Table</span>
@@ -196,10 +344,17 @@ export function DailyTrackerView() {
         }
       />
 
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300">
+          {errorMsg}
+        </div>
+      )}
+
       {/* Date Navigation Bar */}
       <Card className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={() =>
               setSelectedDate((d) =>
                 addDaysToDateString(d, tab === "weekly" ? -7 : -1)
@@ -212,7 +367,7 @@ export function DailyTrackerView() {
           </button>
 
           <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5">
-            <Calendar className="h-4 w-4 text-blue-400" />
+            <Calendar className="h-4 w-4 text-blue-500" />
             <input
               type="date"
               value={selectedDate}
@@ -222,6 +377,7 @@ export function DailyTrackerView() {
           </div>
 
           <button
+            type="button"
             onClick={() =>
               setSelectedDate((d) =>
                 addDaysToDateString(d, tab === "weekly" ? 7 : 1)
@@ -235,8 +391,9 @@ export function DailyTrackerView() {
 
           {selectedDate !== todayColombo && (
             <button
+              type="button"
               onClick={() => setSelectedDate(todayColombo)}
-              className="rounded-xl bg-blue-600/15 border border-blue-500/30 px-3 py-1.5 text-xs font-medium text-blue-400 hover:bg-blue-600/25"
+              className="rounded-xl bg-blue-600/15 border border-blue-500/30 px-3 py-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/25"
             >
               Today
             </button>
@@ -249,14 +406,14 @@ export function DailyTrackerView() {
             {formatColomboDateLabel(selectedDate)}
           </span>
           {selectedDate === todayColombo && (
-            <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+            <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
               Today
             </span>
           )}
         </div>
       </Card>
 
-      {loading && !data ? (
+      {loading && !daily ? (
         <Card>
           <p className="text-sm text-[var(--text-secondary)] py-8 text-center">
             Loading daily record book...
@@ -264,13 +421,13 @@ export function DailyTrackerView() {
         </Card>
       ) : tab === "daily" && daily ? (
         <div className="space-y-6">
-          {/* Daily Routine Section */}
+          {/* Daily Routine Section (Completion + Actual Time only) */}
           <Card>
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
               <div>
                 <h2 className="text-base font-semibold">Daily Routine</h2>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Activity names can be customized in Settings.
+                  Mark completed prayers & habits or enter wake-up/actual times. Names can be customized in Settings.
                 </p>
               </div>
               <div className="w-full sm:w-48">
@@ -288,97 +445,73 @@ export function DailyTrackerView() {
               <table className="w-full text-left border-collapse text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
-                    <th className="py-2.5 pr-3 font-medium">Done</th>
+                    <th className="py-2.5 pr-3 font-medium w-16">Done</th>
                     <th className="py-2.5 px-3 font-medium">Activity</th>
-                    <th className="py-2.5 px-3 font-medium">Actual Time</th>
-                    <th className="py-2.5 px-3 font-medium">Duration (min)</th>
-                    <th className="py-2.5 pl-3 font-medium">Notes</th>
+                    <th className="py-2.5 pl-3 font-medium text-right sm:text-left">
+                      Actual Time
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {daily.activities.map((act) => (
-                    <tr
-                      key={act.activityKey}
-                      className="hover:bg-[var(--bg-elevated)]/40 transition-colors"
-                    >
-                      <td className="py-2.5 pr-3">
-                        <input
-                          type="checkbox"
-                          checked={act.completed}
-                          onChange={(e) =>
-                            patchDaily({
-                              type: "activity",
-                              date: selectedDate,
-                              activityKey: act.activityKey,
-                              completed: e.target.checked,
-                            })
-                          }
-                          className="h-5 w-5 rounded accent-emerald-500 cursor-pointer"
-                        />
-                      </td>
-                      <td className="py-2.5 px-3 font-medium text-[var(--text-primary)] whitespace-nowrap">
-                        {act.activityLabel}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <input
-                          type="time"
-                          defaultValue={act.actualTime}
-                          onBlur={(e) => {
-                            if (e.target.value !== act.actualTime) {
-                              patchDaily({
+                  {daily.activities.map((act) => {
+                    const checked =
+                      routineChecks[act.activityKey] ?? act.completed;
+                    const actualTime =
+                      routineTimes[act.activityKey] ?? act.actualTime;
+                    return (
+                      <tr
+                        key={act.activityKey}
+                        className="hover:bg-[var(--bg-elevated)]/40 transition-colors"
+                      >
+                        <td className="py-2.5 pr-3">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
+                              setRoutineChecks((prev) => ({
+                                ...prev,
+                                [act.activityKey]: nextChecked,
+                              }));
+                              void patchDaily({
                                 type: "activity",
                                 date: selectedDate,
                                 activityKey: act.activityKey,
-                                actualTime: e.target.value,
+                                completed: nextChecked,
                               });
+                            }}
+                            className="h-5 w-5 rounded accent-emerald-500 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-[var(--text-primary)] whitespace-nowrap">
+                          {act.activityLabel}
+                        </td>
+                        <td className="py-2.5 pl-3 text-right sm:text-left">
+                          <input
+                            type="time"
+                            value={actualTime}
+                            onChange={(e) =>
+                              setRoutineTimes((prev) => ({
+                                ...prev,
+                                [act.activityKey]: e.target.value,
+                              }))
                             }
-                          }}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs outline-none focus:border-blue-500"
-                        />
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <input
-                          type="number"
-                          min={0}
-                          placeholder="—"
-                          defaultValue={act.durationMinutes ?? ""}
-                          onBlur={(e) => {
-                            const val =
-                              e.target.value === ""
-                                ? null
-                                : Math.max(0, Number(e.target.value));
-                            if (val !== act.durationMinutes) {
-                              patchDaily({
-                                type: "activity",
-                                date: selectedDate,
-                                activityKey: act.activityKey,
-                                durationMinutes: val,
-                              });
-                            }
-                          }}
-                          className="w-20 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs outline-none focus:border-blue-500 tabular-nums"
-                        />
-                      </td>
-                      <td className="py-2.5 pl-3 min-w-[180px]">
-                        <input
-                          type="text"
-                          placeholder="Optional note..."
-                          defaultValue={act.notes}
-                          onBlur={(e) => {
-                            if (e.target.value !== act.notes) {
-                              patchDaily({
-                                type: "activity",
-                                date: selectedDate,
-                                activityKey: act.activityKey,
-                                notes: e.target.value,
-                              });
-                            }
-                          }}
-                          className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs outline-none focus:border-blue-500"
-                        />
-                      </td>
-                    </tr>
-                  ))}
+                            onBlur={(e) => {
+                              if (e.target.value !== act.actualTime) {
+                                void patchDaily({
+                                  type: "activity",
+                                  date: selectedDate,
+                                  activityKey: act.activityKey,
+                                  actualTime: e.target.value,
+                                });
+                              }
+                            }}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -392,14 +525,17 @@ export function DailyTrackerView() {
                 <strong>No Double-Counting Guarantee:</strong> Study Timer sessions on{" "}
                 {selectedDate} are calculated automatically in the{" "}
                 <strong>Timer (Auto)</strong> column. Enter{" "}
-                <strong>Manual Minutes</strong> only for study done without the Study Timer.
+                <strong>Manual Minutes</strong> for self-study outside the timer, then tap{" "}
+                <strong>Save Daily Record</strong>.
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {subjects.map((subj) => {
-                const theme = SUBJECTS[subj.slug as SubjectSlug] ?? SUBJECTS.physics;
+                const theme =
+                  SUBJECTS[subj.slug as SubjectSlug] ?? SUBJECTS.physics;
                 const totals = getSubjectTotals(subj.id);
+                const categories = getStudyCategoriesForSubject(subj.slug);
 
                 return (
                   <Card key={subj.id}>
@@ -413,7 +549,10 @@ export function DailyTrackerView() {
                           {subj.name}
                         </h3>
                       </div>
-                      <span className="text-sm font-bold tabular-nums" style={{ color: theme.hex }}>
+                      <span
+                        className="text-sm font-bold tabular-nums"
+                        style={{ color: theme.hex }}
+                      >
                         {(totals.combinedSeconds / 3600).toFixed(2)} hrs
                       </span>
                     </div>
@@ -425,9 +564,10 @@ export function DailyTrackerView() {
                         <span className="text-right">Manual (Min)</span>
                       </div>
 
-                      {STUDY_CATEGORIES.map((cat) => {
+                      {categories.map((cat) => {
                         const timerSec = totals.timerCats[cat.key];
-                        const manualMin = totals.manualByCat[cat.key];
+                        const draftKey = `${subj.id}:${cat.key}`;
+                        const draftVal = manualStudyDrafts[draftKey] ?? "0";
                         return (
                           <div
                             key={cat.key}
@@ -441,15 +581,26 @@ export function DailyTrackerView() {
                               <input
                                 type="number"
                                 min={0}
-                                defaultValue={manualMin}
-                                key={`${subj.id}-${cat.key}-${selectedDate}-${manualMin}`}
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setManualStudyDrafts((prev) => ({
+                                    ...prev,
+                                    [draftKey]: e.target.value,
+                                  }))
+                                }
                                 onBlur={(e) => {
                                   const nextVal = Math.max(
                                     0,
                                     Math.round(Number(e.target.value) || 0)
                                   );
-                                  if (nextVal !== manualMin) {
-                                    patchDaily({
+                                  const savedVal =
+                                    daily.manualStudyEntries.find(
+                                      (m) =>
+                                        m.subjectId === subj.id &&
+                                        m.category === cat.key
+                                    )?.durationMinutes ?? 0;
+                                  if (nextVal !== savedVal) {
+                                    void patchDaily({
                                       type: "manual_study",
                                       date: selectedDate,
                                       subjectId: subj.id,
@@ -484,17 +635,17 @@ export function DailyTrackerView() {
           {/* Daily Summary & Sleep */}
           <Card>
             <div className="flex items-center gap-2 mb-4">
-              <Moon className="h-4 w-4 text-violet-400" />
+              <Moon className="h-4 w-4 text-violet-500" />
               <h2 className="text-base font-semibold">Daily Summary & Sleep</h2>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                 <div className="text-xs text-[var(--text-secondary)] flex items-center gap-1.5">
-                  <Clock className="h-3.5 w-3.5 text-blue-400" />
+                  <Clock className="h-3.5 w-3.5 text-blue-500" />
                   <span>Total Study Hours</span>
                 </div>
-                <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-400">
+                <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
                   {(grandTotalSeconds / 3600).toFixed(2)} hrs
                 </div>
               </div>
@@ -506,18 +657,8 @@ export function DailyTrackerView() {
                 <input
                   type="number"
                   min={0}
-                  defaultValue={daily.sleep.eveningSleepMinutes}
-                  key={`eve-${selectedDate}-${daily.sleep.eveningSleepMinutes}`}
-                  onBlur={(e) => {
-                    const v = Math.max(0, Math.round(Number(e.target.value) || 0));
-                    if (v !== daily.sleep.eveningSleepMinutes) {
-                      patchDaily({
-                        type: "sleep",
-                        date: selectedDate,
-                        eveningSleepMinutes: v,
-                      });
-                    }
-                  }}
+                  value={eveningSleepDraft}
+                  onChange={(e) => setEveningSleepDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
                 />
               </div>
@@ -529,18 +670,8 @@ export function DailyTrackerView() {
                 <input
                   type="number"
                   min={0}
-                  defaultValue={daily.sleep.nightSleepMinutes}
-                  key={`night-${selectedDate}-${daily.sleep.nightSleepMinutes}`}
-                  onBlur={(e) => {
-                    const v = Math.max(0, Math.round(Number(e.target.value) || 0));
-                    if (v !== daily.sleep.nightSleepMinutes) {
-                      patchDaily({
-                        type: "sleep",
-                        date: selectedDate,
-                        nightSleepMinutes: v,
-                      });
-                    }
-                  }}
+                  value={nightSleepDraft}
+                  onChange={(e) => setNightSleepDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
                 />
               </div>
@@ -551,17 +682,8 @@ export function DailyTrackerView() {
                 </label>
                 <input
                   type="time"
-                  defaultValue={daily.sleep.sleepingTime}
-                  key={`sleeptime-${selectedDate}-${daily.sleep.sleepingTime}`}
-                  onBlur={(e) => {
-                    if (e.target.value !== daily.sleep.sleepingTime) {
-                      patchDaily({
-                        type: "sleep",
-                        date: selectedDate,
-                        sleepingTime: e.target.value,
-                      });
-                    }
-                  }}
+                  value={sleepingTimeDraft}
+                  onChange={(e) => setSleepingTimeDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold outline-none focus:border-blue-500"
                 />
               </div>
@@ -576,35 +698,31 @@ export function DailyTrackerView() {
                 className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-sm outline-none focus:border-blue-500"
               />
               <button
-                onClick={() =>
-                  patchDaily({
-                    type: "notes",
-                    date: selectedDate,
-                    notes: notesDraft,
-                  })
-                }
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                type="button"
+                onClick={handleSaveAllDaily}
+                disabled={saving}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
               >
                 <Save className="h-3.5 w-3.5" />
-                <span>Save Notes</span>
+                <span>{saving ? "Saving..." : "Save Daily Record"}</span>
               </button>
             </div>
           </Card>
         </div>
-      ) : tab === "weekly" && data ? (
+      ) : tab === "weekly" && fullResponse ? (
         <div className="space-y-6">
           <Card className="overflow-x-auto">
             <h2 className="text-base font-semibold mb-3">
-              7-Day Routine & Study Record ({data.weeklyMetrics.weekDates[0]} to{" "}
-              {data.weeklyMetrics.weekDates[6]})
+              7-Day Routine & Study Record ({fullResponse.weeklyMetrics.weekDates[0]} to{" "}
+              {fullResponse.weeklyMetrics.weekDates[6]})
             </h2>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
                   <th className="py-2.5 pr-3 font-semibold min-w-[160px]">
-                    Activity / Category
+                    Activity / Subject
                   </th>
-                  {data.weekly.map((day) => (
+                  {fullResponse.weekly.map((day) => (
                     <th
                       key={day.recordDate}
                       className="py-2.5 px-2 text-center font-semibold min-w-[82px]"
@@ -622,13 +740,12 @@ export function DailyTrackerView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {/* Routine rows */}
-                {(data.weekly[0]?.activities ?? []).map((tpl) => (
+                {(fullResponse.weekly[0]?.activities ?? []).map((tpl) => (
                   <tr key={tpl.activityKey}>
                     <td className="py-2 pr-3 font-medium">
                       {tpl.activityLabel}
                     </td>
-                    {data.weekly.map((day) => {
+                    {fullResponse.weekly.map((day) => {
                       const entry = day.activities.find(
                         (a) => a.activityKey === tpl.activityKey
                       );
@@ -639,7 +756,7 @@ export function DailyTrackerView() {
                               type="time"
                               defaultValue={entry?.actualTime ?? ""}
                               onBlur={(e) =>
-                                patchDaily({
+                                void patchDaily({
                                   type: "activity",
                                   date: day.recordDate,
                                   activityKey: tpl.activityKey,
@@ -653,7 +770,7 @@ export function DailyTrackerView() {
                               type="checkbox"
                               checked={Boolean(entry?.completed)}
                               onChange={(e) =>
-                                patchDaily({
+                                void patchDaily({
                                   type: "activity",
                                   date: day.recordDate,
                                   activityKey: tpl.activityKey,
@@ -669,19 +786,18 @@ export function DailyTrackerView() {
                   </tr>
                 ))}
 
-                {/* Subject totals per day */}
                 {subjects.map((subj) => (
                   <tr key={subj.id} className="bg-[var(--bg-elevated)]/40">
                     <td className="py-2 pr-3 font-semibold">
                       {subj.name} (hrs)
                     </td>
-                    {data.weekly.map((day) => {
+                    {fullResponse.weekly.map((day) => {
                       const timerCats = day.timerSecondsBySubjectCategory[subj.id];
                       const timerSec = timerCats
                         ? timerCats.mcq +
-                        timerCats.structure +
-                        timerCats.essay +
-                        timerCats.theory
+                          timerCats.structure +
+                          timerCats.essay +
+                          timerCats.theory
                         : 0;
                       const manualMin = day.manualStudyEntries
                         .filter((e) => e.subjectId === subj.id)
@@ -699,10 +815,9 @@ export function DailyTrackerView() {
                   </tr>
                 ))}
 
-                {/* Sleep row */}
                 <tr>
                   <td className="py-2 pr-3 font-medium">Total Sleep (hrs)</td>
-                  {data.weekly.map((day) => {
+                  {fullResponse.weekly.map((day) => {
                     const hrs = (
                       (day.sleep.nightSleepMinutes +
                         day.sleep.eveningSleepMinutes) /
@@ -722,14 +837,13 @@ export function DailyTrackerView() {
             </table>
           </Card>
 
-          {/* Weekly Summary Calculations */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <Card>
               <div className="text-xs text-[var(--text-secondary)]">
                 Total Study (Week)
               </div>
               <div className="mt-1 text-xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
-                {data.weeklyMetrics.totalStudyHours} hrs
+                {fullResponse.weeklyMetrics.totalStudyHours} hrs
               </div>
             </Card>
             <Card>
@@ -737,21 +851,21 @@ export function DailyTrackerView() {
                 Avg / Day (7 days)
               </div>
               <div className="mt-1 text-xl font-bold tabular-nums">
-                {data.weeklyMetrics.averageStudyHoursPerDay} hrs
+                {fullResponse.weeklyMetrics.averageStudyHoursPerDay} hrs
               </div>
             </Card>
             <Card>
               <div className="text-xs text-[var(--text-secondary)]">
-                Subject Totals (P / C / CM)
+                Subject Totals
               </div>
               <div className="mt-1 text-xs font-semibold tabular-nums space-y-0.5">
                 <div>
-                  Phy: {data.weeklyMetrics.hoursBySubject.physics}h · Chem:{" "}
-                  {data.weeklyMetrics.hoursBySubject.chemistry}h
+                  Phy: {fullResponse.weeklyMetrics.hoursBySubject.physics}h · Chem:{" "}
+                  {fullResponse.weeklyMetrics.hoursBySubject.chemistry}h
                 </div>
                 <div>
-                  Maths:{" "}
-                  {data.weeklyMetrics.hoursBySubject["combined-mathematics"]}h
+                  Pure: {fullResponse.weeklyMetrics.hoursBySubject["pure-mathematics"]}h ·
+                  Applied: {fullResponse.weeklyMetrics.hoursBySubject["applied-mathematics"]}h
                 </div>
               </div>
             </Card>
@@ -760,7 +874,7 @@ export function DailyTrackerView() {
                 Routine Completion
               </div>
               <div className="mt-1 text-xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-                {data.weeklyMetrics.routineCompletionPercent}%
+                {fullResponse.weeklyMetrics.routineCompletionPercent}%
               </div>
             </Card>
             <Card>
@@ -768,7 +882,7 @@ export function DailyTrackerView() {
                 Total Sleep (Week)
               </div>
               <div className="mt-1 text-xl font-bold tabular-nums text-violet-600 dark:text-violet-400">
-                {data.weeklyMetrics.totalSleepHours} hrs
+                {fullResponse.weeklyMetrics.totalSleepHours} hrs
               </div>
             </Card>
           </div>
@@ -777,4 +891,3 @@ export function DailyTrackerView() {
     </div>
   );
 }
-

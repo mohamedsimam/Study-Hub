@@ -9,7 +9,7 @@ import {
   SubjectBadge,
   formatDurationSeconds,
 } from "@/components/shared/UI";
-import { STUDY_CATEGORIES, type SubjectSlug } from "@/lib/constants/subjects";
+import { getStudyCategoriesForSubject, type SubjectSlug } from "@/lib/constants/subjects";
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
 import {
   colomboMidnightToUtcMs,
@@ -231,8 +231,10 @@ export function StudyHistoryView() {
                         {chap?.name ?? "General"}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3 uppercase text-[11px]">
-                      {s.category}{" "}
+                    <td className="py-2.5 px-3 text-[11px]">
+                      {getStudyCategoriesForSubject(subj?.slug).find(
+                        (c) => c.key === s.category
+                      )?.label ?? s.category}{" "}
                       <span className="text-[var(--text-muted)]">
                         ({s.source})
                       </span>
@@ -361,7 +363,9 @@ export function StudyHistoryView() {
                   }
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
                 >
-                  {STUDY_CATEGORIES.map((c) => (
+                  {getStudyCategoriesForSubject(
+                    subjectMap.get(editing.subjectId)?.slug
+                  ).map((c) => (
                     <option key={c.key} value={c.key}>
                       {c.label}
                     </option>

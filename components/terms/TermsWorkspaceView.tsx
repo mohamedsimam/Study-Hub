@@ -8,11 +8,13 @@ import {
   ArrowUp,
   CheckCircle2,
   Circle,
+  CornerDownRight,
   Edit3,
   FolderPlus,
   Layers,
   ListChecks,
   Plus,
+  Repeat,
   Settings2,
   Trash2,
   X,
@@ -34,8 +36,9 @@ import {
   isTaskOverdue,
 } from "@/lib/analytics/calculations";
 import {
-  COMBINED_MATHS_SECTIONS,
+  ACTIVE_SUBJECT_SLUGS,
   SUBJECTS,
+  type ActiveSubjectSlug,
   type SubjectSlug,
 } from "@/lib/constants/subjects";
 import { toColomboDateString } from "@/lib/date/colombo";
@@ -43,7 +46,7 @@ import type { AcademicWorkspaceData } from "@/lib/db/repository";
 import type {
   ChapterLearningStatus,
   ChapterRecord,
-  SectionKey,
+  ChapterUnitRecord,
   TaskPriority,
   TaskRecord,
   TaskStatus,
@@ -56,19 +59,24 @@ export function TermsWorkspaceView() {
   );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // Null = Term Directory view; UUID = Opened inside that specific Term
   const [openedTermId, setOpenedTermId] = useState<string | null>(null);
   const [selectedSubjectSlug, setSelectedSubjectSlug] =
-    useState<SubjectSlug>("physics");
-  const [mathSection, setMathSection] = useState<
-    "pure-mathematics" | "applied-mathematics"
-  >("pure-mathematics");
+    useState<ActiveSubjectSlug>("physics");
 
-  const [newChapterName, setNewChapterName] = useState("");
+  // Unit & Chapter state
+  const [newUnitName, setNewUnitName] = useState("");
+  const [chapterDraftByUnit, setChapterDraftByUnit] = useState<
+    Record<string, string>
+  >({});
+  const [subchapterParentId, setSubchapterParentId] = useState<string | null>(
+    null
+  );
+  const [subchapterDraft, setSubchapterDraft] = useState("");
   const [newCategoryName, setNewCategoryName] = useState("");
   const [showColumnManager, setShowColumnManager] = useState(false);
 
   const [editingTerm, setEditingTerm] = useState<TermRecord | null>(null);
+  const [editingUnit, setEditingUnit] = useState<ChapterUnitRecord | null>(null);
   const [editingChapter, setEditingChapter] = useState<ChapterRecord | null>(
     null
   );
@@ -95,7 +103,6 @@ export function TermsWorkspaceView() {
       setWorkspace(json);
       setError("");
 
-      // If user navigated via /terms?term=1, open that Term immediately
       const params = new URLSearchParams(window.location.search);
       const termNumParam = params.get("term");
       if (termNumParam) {
@@ -161,27 +168,20 @@ export function TermsWorkspaceView() {
   const effectiveTaskSubjectId =
     taskSubjectId || activeSubject?.id || workspace?.subjects[0]?.id || "";
 
-  const activeSectionKey: SectionKey =
-    selectedSubjectSlug === "combined-mathematics" ? mathSection : "main";
-
   const sectionCategories = (workspace?.practiceCategories ?? [])
-    .filter(
-      (c) =>
-        c.termSubjectId === activeTermSubject?.id &&
-        c.sectionKey === activeSectionKey
-    )
+    .filter((c) => c.termSubjectId === activeTermSubject?.id)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
-  const sectionChapters = (workspace?.chapters ?? [])
-    .filter(
-      (c) =>
-        c.termSubjectId === activeTermSubject?.id &&
-        c.sectionKey === activeSectionKey
-    )
+  const sectionUnits = (workspace?.chapterUnits ?? [])
+    .filter((u) => u.termSubjectId === activeTermSubject?.id)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const sectionAllChapters = (workspace?.chapters ?? [])
+    .filter((c) => c.termSubjectId === activeTermSubject?.id)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
   const sectionProgress = calculateChaptersGroupProgress(
-    sectionChapters,
+    sectionAllChapters,
     sectionCategories,
     workspace?.tasks ?? []
   );
@@ -194,6 +194,7 @@ export function TermsWorkspaceView() {
 
   const subjectById = new Map((workspace?.subjects ?? []).map((s) => [s.id, s]));
   const chapterById = new Map((workspace?.chapters ?? []).map((c) => [c.id, c]));
+  const unitById = new Map((workspace?.chapterUnits ?? []).map((u) => [u.id, u]));
   const categoryById = new Map(
     (workspace?.practiceCategories ?? []).map((c) => [c.id, c])
   );
@@ -217,20 +218,105 @@ export function TermsWorkspaceView() {
     setTaskPracticeCatId("");
   };
 
-  const handleAddChapter = async (e: React.FormEvent) => {
+  // --- UNIT ACTIONS ---
+  const handleAddUnit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newChapterName.trim() || !activeTermSubject) return;
+    if (!newUnitName.trim() || !activeTermSubject) return;
+    const res = await fetch("/api/chapter-units", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        termSubjectId: activeTermSubject.id,
+        sectionKey: "main",
+        name: newUnitName.trim(),
+      }),
+    });
+    if (res.ok) {
+      setNewUnitName("");
+      await loadWorkspace();
+    }
+  };
+
+  const handleSaveUnit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUnit || !editingUnit.name.trim()) return;
+    await fetch(`/api/chapter-units/${editingUnit.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: editingUnit.name.trim(),
+        notes: editingUnit.notes,
+      }),
+    });
+    setEditingUnit(null);
+    await loadWorkspace();
+  };
+
+  const handleMoveUnit = async (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= sectionUnits.length) return;
+    const ids = sectionUnits.map((u) => u.id);
+    const [item] = ids.splice(index, 1);
+    ids.splice(targetIdx, 0, item);
+    await fetch("/api/chapter-units", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderedIds: ids }),
+    });
+    await loadWorkspace();
+  };
+
+  const handleDeleteUnit = async (id: string) => {
+    await fetch(`/api/chapter-units/${id}`, { method: "DELETE" });
+    await loadWorkspace();
+  };
+
+  // --- CHAPTER & SUBCHAPTER ACTIONS ---
+  const handleAddChapterUnderUnit = async (
+    e: React.FormEvent,
+    unitId: string
+  ) => {
+    e.preventDefault();
+    const name = (chapterDraftByUnit[unitId] ?? "").trim();
+    if (!name || !activeTermSubject) return;
     const res = await fetch("/api/chapters", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         termSubjectId: activeTermSubject.id,
-        sectionKey: activeSectionKey,
-        name: newChapterName.trim(),
+        sectionKey: "main",
+        unitId,
+        parentChapterId: null,
+        name,
       }),
     });
     if (res.ok) {
-      setNewChapterName("");
+      setChapterDraftByUnit((prev) => ({ ...prev, [unitId]: "" }));
+      await loadWorkspace();
+    }
+  };
+
+  const handleAddSubchapter = async (
+    e: React.FormEvent,
+    parentChapter: ChapterRecord
+  ) => {
+    e.preventDefault();
+    const name = subchapterDraft.trim();
+    if (!name || !activeTermSubject) return;
+    const res = await fetch("/api/chapters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        termSubjectId: activeTermSubject.id,
+        sectionKey: parentChapter.sectionKey,
+        unitId: parentChapter.unitId,
+        parentChapterId: parentChapter.id,
+        name,
+      }),
+    });
+    if (res.ok) {
+      setSubchapterDraft("");
+      setSubchapterParentId(null);
       await loadWorkspace();
     }
   };
@@ -251,10 +337,28 @@ export function TermsWorkspaceView() {
     await loadWorkspace();
   };
 
-  const handleMoveChapter = async (index: number, direction: -1 | 1) => {
+  const handleToggleChapter347Complete = async (chapter: ChapterRecord) => {
+    const nextStatus: ChapterLearningStatus =
+      chapter.learningStatus === "completed" ? "in_progress" : "completed";
+    await fetch(`/api/chapters/${chapter.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        learningStatus: nextStatus,
+        completedDate: nextStatus === "completed" ? todayDate : null,
+      }),
+    });
+    await loadWorkspace();
+  };
+
+  const handleMoveSiblingChapters = async (
+    siblings: ChapterRecord[],
+    index: number,
+    direction: -1 | 1
+  ) => {
     const targetIdx = index + direction;
-    if (targetIdx < 0 || targetIdx >= sectionChapters.length) return;
-    const ids = sectionChapters.map((c) => c.id);
+    if (targetIdx < 0 || targetIdx >= siblings.length) return;
+    const ids = siblings.map((c) => c.id);
     const [item] = ids.splice(index, 1);
     ids.splice(targetIdx, 0, item);
     await fetch("/api/chapters", {
@@ -270,6 +374,7 @@ export function TermsWorkspaceView() {
     await loadWorkspace();
   };
 
+  // --- PRACTICE CATEGORY ACTIONS ---
   const handleAddPracticeCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCategoryName.trim() || !activeTermSubject) return;
@@ -278,7 +383,7 @@ export function TermsWorkspaceView() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         termSubjectId: activeTermSubject.id,
-        sectionKey: activeSectionKey,
+        sectionKey: "main",
         name: newCategoryName.trim(),
       }),
     });
@@ -329,8 +434,13 @@ export function TermsWorkspaceView() {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        unitId: editingChapter.unitId,
         name: editingChapter.name,
         learningStatus: editingChapter.learningStatus,
+        completedDate:
+          editingChapter.learningStatus === "completed"
+            ? editingChapter.completedDate || todayDate
+            : editingChapter.completedDate,
         notes: editingChapter.notes,
         targetDate: editingChapter.targetDate || null,
       }),
@@ -386,6 +496,285 @@ export function TermsWorkspaceView() {
     await loadWorkspace();
   };
 
+  const formatChapterLabel = (ch: ChapterRecord) => {
+    const unit = ch.unitId ? unitById.get(ch.unitId) : null;
+    const parent = ch.parentChapterId
+      ? chapterById.get(ch.parentChapterId)
+      : null;
+    return [unit?.name, parent?.name, ch.name].filter(Boolean).join(" › ");
+  };
+
+  const renderChapterRow = (
+    chapter: ChapterRecord,
+    siblings: ChapterRecord[],
+    idx: number,
+    isSubchapter: boolean
+  ) => {
+    const chTasks = (workspace?.tasks ?? []).filter(
+      (t) => t.chapterId === chapter.id
+    );
+    const revTasks = (workspace?.tasks ?? [])
+      .filter((t) => t.revisionChapterId === chapter.id && t.revisionStage)
+      .sort((a, b) => (a.revisionStage ?? 0) - (b.revisionStage ?? 0));
+    const nextRev = revTasks.find((t) => t.status !== "completed");
+    const chProgress = calculateChapterProgress(
+      chapter,
+      sectionCategories,
+      chTasks
+    );
+
+    return (
+      <React.Fragment key={chapter.id}>
+        <tr
+          className={`transition-colors ${
+            isSubchapter
+              ? "bg-[var(--bg-elevated)]/25 hover:bg-[var(--bg-elevated)]/55"
+              : "hover:bg-[var(--bg-elevated)]/40"
+          }`}
+        >
+          <td className={`py-3 pr-3 ${isSubchapter ? "pl-7" : ""}`}>
+            <div className="flex items-start gap-2">
+              {isSubchapter && (
+                <CornerDownRight className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--text-muted)]" />
+              )}
+              <div>
+                <div className="font-semibold text-[var(--text-primary)] flex flex-wrap items-center gap-1.5">
+                  <span>{chapter.name}</span>
+                  {chapter.learningStatus === "completed" && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="h-3 w-3" />
+                      Completed {chapter.completedDate ?? ""}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                  <span>
+                    {chTasks.length > 0
+                      ? `${chTasks.filter((t) => t.status === "completed").length}/${chTasks.length} tasks`
+                      : "No tasks yet"}
+                  </span>
+                  {chapter.targetDate && <span>· Target {chapter.targetDate}</span>}
+                  {revTasks.length > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                      <Repeat className="h-2.5 w-2.5" />
+                      {nextRev
+                        ? `3-4-7 Rev #${nextRev.revisionStage} due ${nextRev.dueDate}`
+                        : `3-4-7 Complete (${revTasks.length}/3)`}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleChapter347Complete(chapter)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                      chapter.learningStatus === "completed"
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20"
+                    }`}
+                  >
+                    <Repeat className="h-3 w-3" />
+                    <span>
+                      {chapter.learningStatus === "completed"
+                        ? "Completed (3-4-7 Active)"
+                        : "Complete & Start 3-4-7"}
+                    </span>
+                  </button>
+                  {!isSubchapter && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubchapterParentId((cur) =>
+                          cur === chapter.id ? null : chapter.id
+                        );
+                        setSubchapterDraft("");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Subchapter</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </td>
+
+          {sectionCategories.map((cat) => {
+            const checked = chapter.categoryCompletions?.[cat.id] === true;
+            const catTasks = chTasks.filter(
+              (t) => t.practiceCategoryId === cat.id
+            );
+            return (
+              <td key={cat.id} className="py-3 px-2.5 text-center">
+                <div className="flex flex-col items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      void handleToggleChapterCategory(chapter, cat.id)
+                    }
+                    aria-label={`${chapter.name} - ${cat.name}`}
+                    className="h-5 w-5 accent-emerald-500 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeSubject) setTaskSubjectId(activeSubject.id);
+                      setTaskChapterId(chapter.id);
+                      setTaskPracticeCatId(cat.id);
+                      setShowTermTaskForm(true);
+                    }}
+                    className="text-[10px] text-[var(--text-muted)] hover:text-blue-500"
+                  >
+                    {catTasks.length > 0
+                      ? `${catTasks.filter((t) => t.status === "completed").length}/${catTasks.length} task`
+                      : "+ task"}
+                  </button>
+                </div>
+              </td>
+            );
+          })}
+
+          <td className="py-3 px-2.5">
+            <ProgressBar
+              value={chProgress}
+              colorHex={SUBJECTS[selectedSubjectSlug]?.hex ?? "#3b82f6"}
+              showLabel
+            />
+          </td>
+
+          <td className="py-3 pl-2.5">
+            <div className="flex items-center justify-end gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleMoveSiblingChapters(siblings, idx, -1)
+                }
+                disabled={idx === 0}
+                aria-label="Move up"
+                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleMoveSiblingChapters(siblings, idx, 1)}
+                disabled={idx === siblings.length - 1}
+                aria-label="Move down"
+                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingChapter(chapter)}
+                aria-label="Edit chapter"
+                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteChapter(chapter.id)}
+                aria-label="Delete chapter"
+                className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </td>
+        </tr>
+
+        {/* Inline Subchapter Add Row */}
+        {!isSubchapter && subchapterParentId === chapter.id && (
+          <tr className="bg-blue-500/5">
+            <td colSpan={sectionCategories.length + 3} className="py-2.5 px-7">
+              <form
+                onSubmit={(e) => void handleAddSubchapter(e, chapter)}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <CornerDownRight className="h-3.5 w-3.5 text-blue-500" />
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={subchapterDraft}
+                  onChange={(e) => setSubchapterDraft(e.target.value)}
+                  placeholder={`New subchapter under "${chapter.name}"...`}
+                  className="flex-1 min-w-[200px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  Add Subchapter
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubchapterParentId(null)}
+                  className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+              </form>
+            </td>
+          </tr>
+        )}
+      </React.Fragment>
+    );
+  };
+
+  const renderChapterGroupTable = (
+    parentChapters: ChapterRecord[],
+    allPool: ChapterRecord[]
+  ) => (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left border-collapse text-xs">
+        <thead>
+          <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+            <th className="py-2.5 pr-3 font-semibold min-w-[230px]">
+              Chapter / Subchapter
+            </th>
+            {sectionCategories.map((cat) => (
+              <th
+                key={cat.id}
+                className="py-2.5 px-2.5 text-center font-semibold min-w-[95px]"
+              >
+                {cat.name}
+              </th>
+            ))}
+            <th className="py-2.5 px-2.5 font-semibold min-w-[110px]">
+              Progress
+            </th>
+            <th className="py-2.5 pl-2.5 text-right font-semibold min-w-[120px]">
+              Actions
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[var(--border-subtle)]">
+          {parentChapters.map((chapter, idx) => {
+            const subchapters = allPool
+              .filter((c) => c.parentChapterId === chapter.id)
+              .sort((a, b) => a.sortOrder - b.sortOrder);
+            return (
+              <React.Fragment key={chapter.id}>
+                {renderChapterRow(chapter, parentChapters, idx, false)}
+                {subchapters.map((sub, sIdx) =>
+                  renderChapterRow(sub, subchapters, sIdx, true)
+                )}
+              </React.Fragment>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  const unassignedChapters = sectionAllChapters.filter(
+    (c) => !c.unitId && !c.parentChapterId
+  );
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -396,8 +785,8 @@ export function TermsWorkspaceView() {
         }
         subtitle={
           activeTerm
-            ? `Academic Terms / ${activeTerm.name} · Manage subjects, chapters, practice milestones, and term tasks.`
-            : `Academic Year → Term → Subject → Chapter → Task · Overall Progress: ${overallYearProgress}%`
+            ? `Academic Terms / ${activeTerm.name} · Term → Subject → Unit → Chapter → Subchapter → Task (3-4-7 Spaced Repetition).`
+            : `Academic Year → Term → Subject → Unit → Chapter → Subchapter → Task · Overall Progress: ${overallYearProgress}%`
         }
         actions={
           activeTerm ? (
@@ -533,7 +922,9 @@ export function TermsWorkspaceView() {
                     </span>
                     <span
                       className={`font-semibold tabular-nums ${
-                        term.overdueTasks > 0 ? "text-rose-400" : ""
+                        term.overdueTasks > 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : ""
                       }`}
                     >
                       {term.overdueTasks}
@@ -549,7 +940,7 @@ export function TermsWorkspaceView() {
 
                 <div className="mt-4 pt-3 border-t border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                   <span>Start: {term.startDate ?? "Not started"}</span>
-                  <span className="inline-flex items-center gap-1 font-medium text-blue-400 group-hover:translate-x-0.5 transition-transform">
+                  <span className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 group-hover:translate-x-0.5 transition-transform">
                     <span>Open Term</span>
                     <ArrowRight className="h-3.5 w-3.5" />
                   </span>
@@ -637,17 +1028,17 @@ export function TermsWorkspaceView() {
             </div>
           </Card>
 
-          {/* 1. Term Tasks Section (Directly inside the opened Term) */}
+          {/* 1. Term Tasks Section */}
           <Card className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
               <div className="flex items-center gap-2">
-                <ListChecks className="h-4 w-4 text-blue-400" />
+                <ListChecks className="h-4 w-4 text-blue-500" />
                 <div>
                   <h2 className="text-base font-semibold">
                     Tasks inside {activeTerm.name}
                   </h2>
                   <p className="text-xs text-[var(--text-secondary)]">
-                    Add and manage tasks directly inside {activeTerm.name} across Physics, Chemistry, and Combined Mathematics.
+                    Includes regular tasks and automatic 3-4-7 spaced repetition revision tasks.
                   </p>
                 </div>
               </div>
@@ -679,7 +1070,6 @@ export function TermsWorkspaceView() {
               </div>
             </div>
 
-            {/* Inline Task Adding Form inside Term */}
             {showTermTaskForm && (
               <form
                 onSubmit={handleCreateTermTask}
@@ -709,7 +1099,7 @@ export function TermsWorkspaceView() {
                       autoFocus
                       value={taskTitle}
                       onChange={(e) => setTaskTitle(e.target.value)}
-                      placeholder="e.g. Complete Newton's Laws Past Paper MCQs"
+                      placeholder="e.g. Complete Newton's Laws Past Papers"
                       className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2"
                     />
                   </div>
@@ -737,7 +1127,7 @@ export function TermsWorkspaceView() {
 
                   <div>
                     <label className="block mb-1 text-[var(--text-secondary)]">
-                      Chapter (optional)
+                      Chapter / Subchapter (optional)
                     </label>
                     <select
                       value={taskChapterId}
@@ -747,7 +1137,7 @@ export function TermsWorkspaceView() {
                       <option value="">General Subject Task</option>
                       {taskFormChapters.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name}
+                          {formatChapterLabel(c)}
                         </option>
                       ))}
                     </select>
@@ -833,11 +1223,10 @@ export function TermsWorkspaceView() {
               </form>
             )}
 
-            {/* Term Task List */}
             {termTasks.length === 0 ? (
               <EmptyState
                 title={`No tasks in ${activeTerm.name} yet`}
-                description="Click 'Add Task' above or '+ task' inside any chapter column to create your first task in this term."
+                description="Click 'Add Task' above, '+ task' inside any chapter column, or complete a chapter to schedule 3-4-7 revisions."
               />
             ) : (
               <div className="space-y-2">
@@ -863,12 +1252,12 @@ export function TermsWorkspaceView() {
                       <div className="flex items-start gap-2.5">
                         <button
                           type="button"
-                          onClick={() => handleToggleTask(task)}
+                          onClick={() => void handleToggleTask(task)}
                           aria-label={`Toggle ${task.title}`}
-                          className="mt-0.5 text-[var(--text-secondary)] hover:text-emerald-400"
+                          className="mt-0.5 text-[var(--text-secondary)] hover:text-emerald-500"
                         >
                           {task.status === "completed" ? (
-                            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
                           ) : (
                             <Circle className="h-4 w-4" />
                           )}
@@ -887,6 +1276,12 @@ export function TermsWorkspaceView() {
                             {subj && (
                               <SubjectBadge slug={subj.slug as SubjectSlug} />
                             )}
+                            {task.revisionStage && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                                <Repeat className="h-3 w-3" />
+                                3-4-7 Rev #{task.revisionStage}
+                              </span>
+                            )}
                             <TaskStatusBadge
                               status={task.status}
                               isOverdue={overdue}
@@ -894,7 +1289,7 @@ export function TermsWorkspaceView() {
                             <PriorityBadge priority={task.priority} />
                             {chap && (
                               <span className="text-[var(--text-secondary)]">
-                                {chap.name}
+                                {formatChapterLabel(chap)}
                               </span>
                             )}
                             {cat && (
@@ -906,7 +1301,7 @@ export function TermsWorkspaceView() {
                               <span
                                 className={
                                   overdue
-                                    ? "font-medium text-rose-400"
+                                    ? "font-medium text-rose-600 dark:text-rose-400"
                                     : "text-[var(--text-muted)]"
                                 }
                               >
@@ -936,9 +1331,9 @@ export function TermsWorkspaceView() {
                         </select>
                         <button
                           type="button"
-                          onClick={() => handleDeleteTask(task.id)}
+                          onClick={() => void handleDeleteTask(task.id)}
                           aria-label="Delete task"
-                          className="rounded p-1 text-rose-400 hover:bg-rose-500/10"
+                          className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -950,35 +1345,33 @@ export function TermsWorkspaceView() {
             )}
           </Card>
 
-          {/* 2. Subject & Chapter Planner inside Opened Term */}
+          {/* 2. Subject, Unit, Chapter & Subchapter Planner */}
           <Card className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[var(--border-subtle)]">
               <div>
                 <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-blue-400" />
+                  <Layers className="h-4 w-4 text-blue-500" />
                   <h2 className="text-base font-semibold">
-                    {activeTerm.name} — Subject & Chapter Planner
+                    {activeTerm.name} — Units, Chapters & Subchapters
                   </h2>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                  Enter your exact chapter names and customize practice columns freely.
+                  Create a Unit first, then add Chapters and Subchapters under it, reorder freely, and track 3-4-7 revisions.
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-xs text-[var(--text-secondary)]">
-                  Section Progress:
+                  Subject Progress:
                 </span>
-                <span className="text-sm font-bold tabular-nums text-blue-400">
+                <span className="text-sm font-bold tabular-nums text-blue-600 dark:text-blue-400">
                   {sectionProgress}%
                 </span>
               </div>
             </div>
 
-            {/* Subject Tabs */}
+            {/* 4 Subject Tabs: Physics | Chemistry | Pure Mathematics | Applied Mathematics */}
             <div className="flex flex-wrap gap-2">
-              {(
-                ["physics", "chemistry", "combined-mathematics"] as SubjectSlug[]
-              ).map((slug) => {
+              {ACTIVE_SUBJECT_SLUGS.map((slug) => {
                 const theme = SUBJECTS[slug];
                 const active = selectedSubjectSlug === slug;
                 return (
@@ -1006,37 +1399,17 @@ export function TermsWorkspaceView() {
               })}
             </div>
 
-            {/* Combined Mathematics Sub-tabs */}
-            {selectedSubjectSlug === "combined-mathematics" && (
-              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
-                {COMBINED_MATHS_SECTIONS.map((sec) => (
-                  <button
-                    key={sec.slug}
-                    type="button"
-                    onClick={() => setMathSection(sec.slug)}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                      mathSection === sec.slug
-                        ? "bg-violet-600 text-white"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {sec.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Add Chapter & Customize Columns */}
+            {/* Add Unit + Customize Practice Columns */}
             <div className="flex flex-col sm:flex-row gap-2.5 sm:items-center sm:justify-between">
               <form
-                onSubmit={handleAddChapter}
+                onSubmit={handleAddUnit}
                 className="flex flex-1 max-w-md gap-2"
               >
                 <input
                   type="text"
-                  value={newChapterName}
-                  onChange={(e) => setNewChapterName(e.target.value)}
-                  placeholder="Enter exact chapter name..."
+                  value={newUnitName}
+                  onChange={(e) => setNewUnitName(e.target.value)}
+                  placeholder={`New unit name (e.g. Unit 01 — Mechanics)...`}
                   className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs outline-none focus:border-blue-500"
                 />
                 <button
@@ -1044,7 +1417,7 @@ export function TermsWorkspaceView() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
-                  <span>Add Chapter</span>
+                  <span>Add Unit</span>
                 </button>
               </form>
 
@@ -1074,16 +1447,16 @@ export function TermsWorkspaceView() {
                         defaultValue={cat.name}
                         onBlur={(e) => {
                           if (e.target.value !== cat.name) {
-                            handleRenameCategory(cat.id, e.target.value);
+                            void handleRenameCategory(cat.id, e.target.value);
                           }
                         }}
-                        className="w-28 bg-transparent outline-none font-medium"
+                        className="w-32 bg-transparent outline-none font-medium"
                       />
                       <button
                         type="button"
-                        onClick={() => handleDeleteCategory(cat.id)}
+                        onClick={() => void handleDeleteCategory(cat.id)}
                         aria-label={`Delete ${cat.name}`}
-                        className="text-rose-400 hover:text-rose-300"
+                        className="text-rose-500 hover:text-rose-400"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -1111,162 +1484,142 @@ export function TermsWorkspaceView() {
               </div>
             )}
 
-            {sectionChapters.length === 0 ? (
+            {/* Units List */}
+            {sectionUnits.length === 0 && unassignedChapters.length === 0 ? (
               <EmptyState
-                title="No chapters entered yet"
-                description="Add your exact syllabus chapter names above to track Theory, Teacher Questions, Past Papers, Term Papers, MCQs, and tasks."
+                title={`No units in ${SUBJECTS[selectedSubjectSlug].name} yet`}
+                description="Start by adding a Unit above (e.g. Unit 01 — Mechanics), then add chapters and subchapters inside that unit."
               />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
-                      <th className="py-2.5 pr-3 font-semibold min-w-[180px]">
-                        Chapter
-                      </th>
-                      {sectionCategories.map((cat) => (
-                        <th
-                          key={cat.id}
-                          className="py-2.5 px-2.5 text-center font-semibold min-w-[95px]"
-                        >
-                          {cat.name}
-                        </th>
-                      ))}
-                      <th className="py-2.5 px-2.5 font-semibold min-w-[110px]">
-                        Progress
-                      </th>
-                      <th className="py-2.5 pl-2.5 text-right font-semibold min-w-[120px]">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--border-subtle)]">
-                    {sectionChapters.map((chapter, idx) => {
-                      const chTasks = (workspace?.tasks ?? []).filter(
-                        (t) => t.chapterId === chapter.id
-                      );
-                      const chProgress = calculateChapterProgress(
-                        chapter,
-                        sectionCategories,
-                        chTasks
-                      );
-                      return (
-                        <tr
-                          key={chapter.id}
-                          className="hover:bg-[var(--bg-elevated)]/40 transition-colors"
-                        >
-                          <td className="py-3 pr-3">
-                            <div className="font-semibold text-[var(--text-primary)]">
-                              {chapter.name}
-                            </div>
-                            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                              {chTasks.length > 0
-                                ? `${chTasks.filter((t) => t.status === "completed").length}/${chTasks.length} tasks`
-                                : "No tasks yet"}
-                              {chapter.targetDate
-                                ? ` · Target ${chapter.targetDate}`
-                                : ""}
-                            </div>
-                          </td>
+              <div className="space-y-4">
+                {sectionUnits.map((unit, uIdx) => {
+                  const unitPool = sectionAllChapters.filter(
+                    (c) => c.unitId === unit.id
+                  );
+                  const unitParentChapters = unitPool
+                    .filter((c) => !c.parentChapterId)
+                    .sort((a, b) => a.sortOrder - b.sortOrder);
+                  const unitProgress = calculateChaptersGroupProgress(
+                    unitPool,
+                    sectionCategories,
+                    workspace?.tasks ?? []
+                  );
 
-                          {sectionCategories.map((cat) => {
-                            const checked =
-                              chapter.categoryCompletions?.[cat.id] === true;
-                            const catTasks = chTasks.filter(
-                              (t) => t.practiceCategoryId === cat.id
-                            );
-                            return (
-                              <td
-                                key={cat.id}
-                                className="py-3 px-2.5 text-center"
-                              >
-                                <div className="flex flex-col items-center gap-1">
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() =>
-                                      handleToggleChapterCategory(
-                                        chapter,
-                                        cat.id
-                                      )
-                                    }
-                                    aria-label={`${chapter.name} - ${cat.name}`}
-                                    className="h-5 w-5 accent-emerald-500 cursor-pointer"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (activeSubject) {
-                                        setTaskSubjectId(activeSubject.id);
-                                      }
-                                      setTaskChapterId(chapter.id);
-                                      setTaskPracticeCatId(cat.id);
-                                      setShowTermTaskForm(true);
-                                    }}
-                                    className="text-[10px] text-[var(--text-muted)] hover:text-blue-400"
-                                  >
-                                    {catTasks.length > 0
-                                      ? `${catTasks.filter((t) => t.status === "completed").length}/${catTasks.length} task`
-                                      : "+ task"}
-                                  </button>
-                                </div>
-                              </td>
-                            );
-                          })}
+                  return (
+                    <div
+                      key={unit.id}
+                      className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]/30 p-4 space-y-3"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="rounded-md bg-blue-600/15 px-2 py-0.5 text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                              Unit {uIdx + 1}
+                            </span>
+                            <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                              {unit.name}
+                            </h3>
+                          </div>
+                          {unit.notes && (
+                            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                              {unit.notes}
+                            </p>
+                          )}
+                        </div>
 
-                          <td className="py-3 px-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="w-28">
                             <ProgressBar
-                              value={chProgress}
-                              colorHex={
-                                SUBJECTS[selectedSubjectSlug]?.hex ?? "#3b82f6"
-                              }
+                              value={unitProgress}
+                              colorHex={SUBJECTS[selectedSubjectSlug].hex}
                               showLabel
                             />
-                          </td>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleMoveUnit(uIdx, -1)}
+                            disabled={uIdx === 0}
+                            aria-label="Move unit up"
+                            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-30"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleMoveUnit(uIdx, 1)}
+                            disabled={uIdx === sectionUnits.length - 1}
+                            aria-label="Move unit down"
+                            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-30"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingUnit(unit)}
+                            aria-label="Edit unit"
+                            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteUnit(unit.id)}
+                            aria-label="Delete unit"
+                            className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
 
-                          <td className="py-3 pl-2.5">
-                            <div className="flex items-center justify-end gap-1">
-                              <button
-                                type="button"
-                                onClick={() => handleMoveChapter(idx, -1)}
-                                disabled={idx === 0}
-                                aria-label="Move up"
-                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
-                              >
-                                <ArrowUp className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleMoveChapter(idx, 1)}
-                                disabled={idx === sectionChapters.length - 1}
-                                aria-label="Move down"
-                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
-                              >
-                                <ArrowDown className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingChapter(chapter)}
-                                aria-label="Edit chapter"
-                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteChapter(chapter.id)}
-                                aria-label="Delete chapter"
-                                className="rounded p-1 text-rose-400 hover:bg-rose-500/10"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                      {/* Add Chapter inside this Unit */}
+                      <form
+                        onSubmit={(e) => void handleAddChapterUnderUnit(e, unit.id)}
+                        className="flex flex-wrap gap-2 max-w-lg"
+                      >
+                        <input
+                          type="text"
+                          value={chapterDraftByUnit[unit.id] ?? ""}
+                          onChange={(e) =>
+                            setChapterDraftByUnit((prev) => ({
+                              ...prev,
+                              [unit.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={`Add chapter under "${unit.name}"...`}
+                          className="flex-1 min-w-[200px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>Add Chapter</span>
+                        </button>
+                      </form>
+
+                      {unitParentChapters.length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)] py-3">
+                          No chapters in this unit yet. Add a chapter above.
+                        </p>
+                      ) : (
+                        renderChapterGroupTable(unitParentChapters, unitPool)
+                      )}
+                    </div>
+                  );
+                })}
+
+                {unassignedChapters.length > 0 && (
+                  <div className="rounded-2xl border border-dashed border-[var(--border-strong)] p-4 space-y-3">
+                    <div className="text-xs font-semibold text-[var(--text-secondary)]">
+                      Unassigned Chapters (Edit a chapter to move it into a Unit)
+                    </div>
+                    {renderChapterGroupTable(
+                      unassignedChapters,
+                      sectionAllChapters.filter((c) => !c.unitId)
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </Card>
@@ -1383,7 +1736,76 @@ export function TermsWorkspaceView() {
         </div>
       )}
 
-      {/* Edit Chapter Modal */}
+      {/* Edit Unit Modal */}
+      {editingUnit && (
+        <div
+          onClick={() => setEditingUnit(null)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveUnit}
+            className="w-full max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold">Edit Unit</h3>
+              <button
+                type="button"
+                onClick={() => setEditingUnit(null)}
+                className="rounded p-1 text-[var(--text-secondary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block mb-1 text-[var(--text-secondary)]">
+                  Unit Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editingUnit.name}
+                  onChange={(e) =>
+                    setEditingUnit({ ...editingUnit, name: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 text-[var(--text-secondary)]">
+                  Unit Notes
+                </label>
+                <textarea
+                  rows={2}
+                  value={editingUnit.notes}
+                  onChange={(e) =>
+                    setEditingUnit({ ...editingUnit, notes: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingUnit(null)}
+                className="rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
+              >
+                Save Unit
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Chapter / Subchapter Modal (with 3-4-7 Completion Date & Unit Assignment) */}
       {editingChapter && (
         <div
           onClick={() => setEditingChapter(null)}
@@ -1395,7 +1817,9 @@ export function TermsWorkspaceView() {
             className="w-full max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold">Edit Chapter</h3>
+              <h3 className="text-base font-semibold">
+                Edit {editingChapter.parentChapterId ? "Subchapter" : "Chapter"}
+              </h3>
               <button
                 type="button"
                 onClick={() => setEditingChapter(null)}
@@ -1407,7 +1831,7 @@ export function TermsWorkspaceView() {
             <div className="space-y-3 text-xs">
               <div>
                 <label className="block mb-1 text-[var(--text-secondary)]">
-                  Chapter Name
+                  Name
                 </label>
                 <input
                   type="text"
@@ -1422,20 +1846,50 @@ export function TermsWorkspaceView() {
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+
+              {sectionUnits.length > 0 && !editingChapter.parentChapterId && (
                 <div>
                   <label className="block mb-1 text-[var(--text-secondary)]">
-                    Learning Status
+                    Unit
                   </label>
                   <select
-                    value={editingChapter.learningStatus}
+                    value={editingChapter.unitId ?? ""}
                     onChange={(e) =>
                       setEditingChapter({
                         ...editingChapter,
-                        learningStatus: e.target
-                          .value as ChapterLearningStatus,
+                        unitId: e.target.value || null,
                       })
                     }
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+                  >
+                    <option value="">Unassigned</option>
+                    {sectionUnits.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block mb-1 text-[var(--text-secondary)]">
+                    Learning Status (3-4-7 Trigger)
+                  </label>
+                  <select
+                    value={editingChapter.learningStatus}
+                    onChange={(e) => {
+                      const nextSt = e.target.value as ChapterLearningStatus;
+                      setEditingChapter({
+                        ...editingChapter,
+                        learningStatus: nextSt,
+                        completedDate:
+                          nextSt === "completed"
+                            ? editingChapter.completedDate || todayDate
+                            : editingChapter.completedDate,
+                      });
+                    }}
                     className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
                   >
                     <option value="not_started">Not Started</option>
@@ -1460,6 +1914,29 @@ export function TermsWorkspaceView() {
                   />
                 </div>
               </div>
+
+              {editingChapter.learningStatus === "completed" && (
+                <div>
+                  <label className="block mb-1 text-[var(--text-secondary)]">
+                    Completion Date (Day 0 for 3-4-7 Revision)
+                  </label>
+                  <input
+                    type="date"
+                    value={editingChapter.completedDate ?? todayDate}
+                    onChange={(e) =>
+                      setEditingChapter({
+                        ...editingChapter,
+                        completedDate: e.target.value || todayDate,
+                      })
+                    }
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+                  />
+                  <p className="mt-1 text-[11px] text-violet-600 dark:text-violet-300">
+                    Revision #1 is automatically scheduled +3 days after this date; completing #1 schedules #2 (+4 days), then #3 (+7 days).
+                  </p>
+                </div>
+              )}
+
               <div>
                 <label className="block mb-1 text-[var(--text-secondary)]">
                   Notes
@@ -1489,7 +1966,7 @@ export function TermsWorkspaceView() {
                 type="submit"
                 className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
               >
-                Save Chapter
+                Save Changes
               </button>
             </div>
           </form>

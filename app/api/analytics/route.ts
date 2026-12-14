@@ -118,6 +118,8 @@ export async function GET(req: Request) {
       totalHours: number;
       physics: number;
       chemistry: number;
+      pureMaths: number;
+      appliedMaths: number;
       combinedMaths: number;
     }> = [];
     if (mode === "yearly") {
@@ -140,6 +142,8 @@ export async function GET(req: Request) {
           totalHours: mRes.totalHours,
           physics: mRes.bySubject.physics,
           chemistry: mRes.bySubject.chemistry,
+          pureMaths: mRes.bySubject["pure-mathematics"],
+          appliedMaths: mRes.bySubject["applied-mathematics"],
           combinedMaths: mRes.bySubject["combined-mathematics"],
         });
       }

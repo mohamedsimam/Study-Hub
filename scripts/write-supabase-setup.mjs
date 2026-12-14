@@ -4,6 +4,7 @@ import crypto from "crypto";
 
 const root = process.cwd();
 const envPath = path.join(root, ".env.local");
+const setupSqlPath = path.join(root, "data", "supabase-setup.sql");
 
 function parseEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return {};
@@ -29,14 +30,18 @@ const publishable =
   process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
   existingEnv.SUPABASE_PUBLISHABLE_KEY?.trim();
 
-if (!url || !publishable) {
-  console.error("Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY");
-  process.exit(1);
+// Preserve gate token from env or existing generated setup SQL
+let existingSqlGate = "";
+if (fs.existsSync(setupSqlPath)) {
+  const existingSql = fs.readFileSync(setupSqlPath, "utf8");
+  const match = existingSql.match(/VALUES\s*\(1,\s*'([^']+)'\)/i);
+  if (match?.[1]) existingSqlGate = match[1];
 }
 
 const gate =
   process.env.STUDY_HUB_DB_GATE?.trim() ||
   existingEnv.STUDY_HUB_DB_GATE?.trim() ||
+  existingSqlGate ||
   crypto.randomBytes(24).toString("hex");
 
 const schema1 = fs.readFileSync(
@@ -45,6 +50,10 @@ const schema1 = fs.readFileSync(
 );
 const schema2 = fs.readFileSync(
   path.join(root, "supabase", "migrations", "002_profiles_and_auth.sql"),
+  "utf8"
+);
+const schema3 = fs.readFileSync(
+  path.join(root, "supabase", "migrations", "003_units_subchapters_347_maths_split.sql"),
   "utf8"
 );
 
@@ -88,7 +97,7 @@ BEGIN
   FOREACH tbl IN ARRAY ARRAY[
     'profiles',
     'academic_years', 'subjects', 'terms', 'term_subjects',
-    'chapter_practice_categories', 'chapters', 'tasks',
+    'chapter_practice_categories', 'chapter_units', 'chapters', 'tasks',
     'timetable_sessions', 'study_sessions', 'daily_records',
     'daily_activity_entries', 'daily_study_entries', 'sleep_records',
     'exams', 'exam_results', 'notification_preferences',
@@ -107,22 +116,24 @@ END $$;
 
 fs.mkdirSync(path.join(root, "data"), { recursive: true });
 fs.writeFileSync(
-  path.join(root, "data", "supabase-setup.sql"),
-  `${schema1}\n${schema2}\n${access}`,
+  setupSqlPath,
+  `${schema1}\n${schema2}\n${schema3}\n${access}`,
   "utf8"
 );
+console.log("wrote data/supabase-setup.sql");
 
-// Preserve any extra keys in .env.local while ensuring URL, publishable key, and gate are set
-const mergedEnv = {
-  ...existingEnv,
-  NEXT_PUBLIC_SUPABASE_URL: url,
-  SUPABASE_PUBLISHABLE_KEY: publishable,
-  STUDY_HUB_DB_GATE: gate,
-};
-const envLines = [
-  "# STUDY HUB local secrets. This file is gitignored.",
-  ...Object.entries(mergedEnv).map(([k, v]) => `${k}=${v}`),
-  "",
-];
-fs.writeFileSync(envPath, envLines.join("\n"), "utf8");
-console.log("wrote .env.local and data/supabase-setup.sql");
+if (url && publishable) {
+  const mergedEnv = {
+    ...existingEnv,
+    NEXT_PUBLIC_SUPABASE_URL: url,
+    SUPABASE_PUBLISHABLE_KEY: publishable,
+    STUDY_HUB_DB_GATE: gate,
+  };
+  const envLines = [
+    "# STUDY HUB local secrets. This file is gitignored.",
+    ...Object.entries(mergedEnv).map(([k, v]) => `${k}=${v}`),
+    "",
+  ];
+  fs.writeFileSync(envPath, envLines.join("\n"), "utf8");
+  console.log("updated .env.local");
+}

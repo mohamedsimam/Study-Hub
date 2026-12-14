@@ -12,6 +12,7 @@ import {
   isTaskOverdue,
 } from "@/lib/analytics/calculations";
 import {
+  addDaysToDateString,
   COLOMBO_UTC_OFFSET_MS,
   TARGET_EXAM_TIMESTAMP_MS,
   getCountdownToTarget,
@@ -389,5 +390,138 @@ describe("LocalRepository Multi-Profile Auth & End-to-End Integration", () => {
     });
     expect(range.dayCount).toBe(3);
     expect(range.totalHours).toBe(0);
+  });
+
+  it("supports Pure & Applied Maths split, Daily batch save, Units/Subchapters, and 3-4-7 Spaced Repetition", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "05");
+    const ws = await repo.getAcademicWorkspace(user.id);
+
+    // 1. Combined Maths split into Pure Mathematics & Applied Mathematics + Sir's Practice Q
+    const slugs = ws.subjects.map((s) => s.slug);
+    expect(slugs).toContain("pure-mathematics");
+    expect(slugs).toContain("applied-mathematics");
+    expect(slugs).not.toContain("combined-mathematics");
+
+    const pureMaths = ws.subjects.find((s) => s.slug === "pure-mathematics")!;
+    const appliedMaths = ws.subjects.find(
+      (s) => s.slug === "applied-mathematics"
+    )!;
+    const term1 = ws.terms.find((t) => t.termNumber === 1)!;
+    const pureTs = ws.termSubjects.find(
+      (ts) => ts.termId === term1.id && ts.subjectId === pureMaths.id
+    )!;
+    const pureCats = ws.practiceCategories.filter(
+      (c) => c.termSubjectId === pureTs.id
+    );
+    expect(pureCats.some((c) => c.name === "Sir's Practice Q")).toBe(true);
+
+    // 2. Daily Tracker batch save persists routine, manual study for both maths parts, sleep & notes
+    const batchBundle = await repo.saveDailyRecordBatch(user.id, {
+      date: "2026-12-14",
+      activities: [
+        { activityKey: "wake_up_time", actualTime: "04:45" },
+        { activityKey: "subah", completed: true },
+      ],
+      manualStudy: [
+        { subjectId: pureMaths.id, category: "mcq", durationMinutes: 45 },
+        { subjectId: appliedMaths.id, category: "theory", durationMinutes: 60 },
+      ],
+      sleep: {
+        eveningSleepMinutes: 30,
+        nightSleepMinutes: 390,
+        sleepingTime: "23:30",
+      },
+      notes: "Completed Pure Maths Sir's Practice Q",
+    });
+    expect(
+      batchBundle.activities.find((a) => a.activityKey === "wake_up_time")
+        ?.actualTime
+    ).toBe("04:45");
+    expect(
+      batchBundle.manualStudyEntries.find((m) => m.subjectId === pureMaths.id)
+        ?.durationMinutes
+    ).toBe(45);
+    expect(
+      batchBundle.manualStudyEntries.find((m) => m.subjectId === appliedMaths.id)
+        ?.durationMinutes
+    ).toBe(60);
+    expect(batchBundle.sleep.sleepingTime).toBe("23:30");
+    expect(batchBundle.notes).toBe("Completed Pure Maths Sir's Practice Q");
+
+    // 3. Unit -> Chapter -> Subchapter hierarchy & reordering
+    const unit1 = await repo.createChapterUnit(user.id, {
+      termSubjectId: pureTs.id,
+      sectionKey: "main",
+      name: "Unit 01 — Algebra",
+    });
+    const unit2 = await repo.createChapterUnit(user.id, {
+      termSubjectId: pureTs.id,
+      sectionKey: "main",
+      name: "Unit 02 — Calculus",
+    });
+    await repo.reorderChapterUnits(user.id, [unit2.id, unit1.id]);
+    const wsUnits = await repo.getAcademicWorkspace(user.id);
+    expect(wsUnits.chapterUnits[0].id).toBe(unit2.id);
+
+    const ch1 = await repo.createChapter(user.id, {
+      termSubjectId: pureTs.id,
+      sectionKey: "main",
+      unitId: unit1.id,
+      name: "Quadratic Equations",
+    });
+    const sub1 = await repo.createChapter(user.id, {
+      termSubjectId: pureTs.id,
+      sectionKey: "main",
+      unitId: unit1.id,
+      parentChapterId: ch1.id,
+      name: "Discriminant & Roots",
+    });
+    expect(sub1.parentChapterId).toBe(ch1.id);
+    expect(sub1.unitId).toBe(unit1.id);
+
+    // 4. 3-4-7 Spaced Repetition Learning Method
+    const completedOn = "2026-12-10";
+    const completedCh = await repo.updateChapter(user.id, ch1.id, {
+      learningStatus: "completed",
+      completedDate: completedOn,
+    });
+    expect(completedCh.completedDate).toBe("2026-12-10");
+
+    let tasks = await repo.listTasks(user.id);
+    const rev1 = tasks.find(
+      (t) => t.revisionChapterId === ch1.id && t.revisionStage === 1
+    );
+    expect(rev1).toBeDefined();
+    expect(rev1!.dueDate).toBe("2026-12-13"); // +3 days
+
+    // Completing Revision #1 schedules Revision #2 (+4 days from completion day)
+    await repo.updateTask(user.id, rev1!.id, { status: "completed" });
+    // Completing again should never duplicate Stage 2
+    await repo.updateTask(user.id, rev1!.id, { status: "completed" });
+
+    const today = toColomboDateString();
+    tasks = await repo.listTasks(user.id);
+    const rev2List = tasks.filter(
+      (t) => t.revisionChapterId === ch1.id && t.revisionStage === 2
+    );
+    expect(rev2List).toHaveLength(1);
+    expect(rev2List[0].dueDate).toBe(addDaysToDateString(today, 4));
+
+    // Completing Revision #2 schedules Revision #3 (+7 days from completion day)
+    await repo.updateTask(user.id, rev2List[0].id, { status: "completed" });
+    tasks = await repo.listTasks(user.id);
+    const rev3 = tasks.find(
+      (t) => t.revisionChapterId === ch1.id && t.revisionStage === 3
+    );
+    expect(rev3).toBeDefined();
+    expect(rev3!.dueDate).toBe(addDaysToDateString(today, 7));
+
+    // Deleting unit cascades chapters & subchapters cleanly
+    await repo.deleteChapterUnit(user.id, unit1.id);
+    const wsAfterDelete = await repo.getAcademicWorkspace(user.id);
+    expect(
+      wsAfterDelete.chapters.some((c) => c.id === ch1.id || c.id === sub1.id)
+    ).toBe(false);
   });
 });

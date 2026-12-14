@@ -6,6 +6,7 @@ export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type StudyCategory = "mcq" | "structure" | "essay" | "theory";
 export type SectionKey = "main" | "pure-mathematics" | "applied-mathematics";
 export type ChapterLearningStatus = "not_started" | "in_progress" | "completed";
+export type RevisionStage = 1 | 2 | 3;
 export type TimetableActivityType =
   | "study"
   | "school"
@@ -51,12 +52,26 @@ export interface PracticeCategoryRecord {
   sortOrder: number;
 }
 
-export interface ChapterRecord {
+export interface ChapterUnitRecord {
   id: string;
   termSubjectId: string;
   sectionKey: SectionKey;
   name: string;
+  notes: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChapterRecord {
+  id: string;
+  termSubjectId: string;
+  sectionKey: SectionKey;
+  unitId: string | null;
+  parentChapterId: string | null;
+  name: string;
   learningStatus: ChapterLearningStatus;
+  completedDate: string | null;
   notes: string;
   targetDate: string | null;
   sortOrder: number;
@@ -71,6 +86,8 @@ export interface TaskRecord {
   subjectId: string;
   chapterId: string | null;
   practiceCategoryId: string | null;
+  revisionChapterId: string | null;
+  revisionStage: RevisionStage | null;
   title: string;
   description: string;
   priority: TaskPriority;

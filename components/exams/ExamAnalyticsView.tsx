@@ -15,7 +15,7 @@ import {
 import { TrendingUp } from "lucide-react";
 import { Card, EmptyState, PageHeader } from "@/components/shared/UI";
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
-import { SUBJECTS, type SubjectSlug } from "@/lib/constants/subjects";
+import { ACTIVE_SUBJECT_SLUGS, SUBJECTS, type SubjectSlug } from "@/lib/constants/subjects";
 import type { SubjectExamStats } from "@/lib/analytics/calculations";
 import type { ExamRecord, SubjectRecord } from "@/types";
 
@@ -62,7 +62,7 @@ export function ExamAnalyticsView() {
     <div className="space-y-6">
       <PageHeader
         title="Exam Analytics"
-        subtitle="Dedicated performance dashboards for Physics, Chemistry, and Combined Mathematics."
+        subtitle="Dedicated performance dashboards for Physics, Chemistry, Pure Mathematics, and Applied Mathematics."
       />
 
       <div className="flex flex-wrap gap-2">
@@ -76,30 +76,28 @@ export function ExamAnalyticsView() {
         >
           Subject Comparison
         </button>
-        {(["physics", "chemistry", "combined-mathematics"] as SubjectSlug[]).map(
-          (slug) => {
-            const theme = SUBJECTS[slug];
-            const active = selectedTab === slug;
-            return (
-              <button
-                key={slug}
-                onClick={() => setSelectedTab(slug)}
-                className={`rounded-xl border px-4 py-2 text-xs font-semibold transition-colors ${
-                  active
-                    ? "text-white"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                }`}
-                style={
-                  active
-                    ? { backgroundColor: theme.hex, borderColor: theme.hex }
-                    : undefined
-                }
-              >
-                {theme.name}
-              </button>
-            );
-          }
-        )}
+        {ACTIVE_SUBJECT_SLUGS.map((slug) => {
+          const theme = SUBJECTS[slug];
+          const active = selectedTab === slug;
+          return (
+            <button
+              key={slug}
+              onClick={() => setSelectedTab(slug)}
+              className={`rounded-xl border px-4 py-2 text-xs font-semibold transition-colors ${
+                active
+                  ? "text-white"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+              }`}
+              style={
+                active
+                  ? { backgroundColor: theme.hex, borderColor: theme.hex }
+                  : undefined
+              }
+            >
+              {theme.name}
+            </button>
+          );
+        })}
       </div>
 
       {selectedTab === "comparison" ? (
@@ -111,7 +109,7 @@ export function ExamAnalyticsView() {
           />
         ) : (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               {stats.map((s) => (
                 <Card key={s.subjectSlug}>
                   <div className="flex items-center justify-between">

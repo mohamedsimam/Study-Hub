@@ -34,6 +34,8 @@ interface AnalyticsApiResponse {
     totalHours: number;
     physics: number;
     chemistry: number;
+    pureMaths: number;
+    appliedMaths: number;
     combinedMaths: number;
   }>;
   terms: TermSummary[];
@@ -93,9 +95,14 @@ export function StudyAnalyticsView() {
           fill: SUBJECTS.chemistry.hex,
         },
         {
-          subject: "Combined Maths",
-          hours: current.bySubject["combined-mathematics"],
-          fill: SUBJECTS["combined-mathematics"].hex,
+          subject: "Pure Maths",
+          hours: current.bySubject["pure-mathematics"],
+          fill: SUBJECTS["pure-mathematics"].hex,
+        },
+        {
+          subject: "Applied Maths",
+          hours: current.bySubject["applied-mathematics"],
+          fill: SUBJECTS["applied-mathematics"].hex,
         },
       ]
     : [];
@@ -103,7 +110,7 @@ export function StudyAnalyticsView() {
   const categoryData = current
     ? [
         { category: "Theory", hours: current.byCategory.theory },
-        { category: "MCQ", hours: current.byCategory.mcq },
+        { category: "MCQ / Practice Q", hours: current.byCategory.mcq },
         { category: "Structure", hours: current.byCategory.structure },
         { category: "Essay", hours: current.byCategory.essay },
       ]
@@ -274,7 +281,8 @@ export function StudyAnalyticsView() {
                         <Legend />
                         <Bar dataKey="physics" name="Physics" stackId="a" fill={SUBJECTS.physics.hex} />
                         <Bar dataKey="chemistry" name="Chemistry" stackId="a" fill={SUBJECTS.chemistry.hex} />
-                        <Bar dataKey="combinedMaths" name="Combined Maths" stackId="a" fill={SUBJECTS["combined-mathematics"].hex} />
+                        <Bar dataKey="pureMaths" name="Pure Maths" stackId="a" fill={SUBJECTS["pure-mathematics"].hex} />
+                        <Bar dataKey="appliedMaths" name="Applied Maths" stackId="a" fill={SUBJECTS["applied-mathematics"].hex} />
                       </BarChart>
                     ) : (
                       <LineChart data={current.dailySeries}>
@@ -286,7 +294,8 @@ export function StudyAnalyticsView() {
                         <Line type="monotone" dataKey="totalHours" name="Total" stroke="var(--text-primary)" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="physics" name="Physics" stroke={SUBJECTS.physics.hex} strokeWidth={2} />
                         <Line type="monotone" dataKey="chemistry" name="Chemistry" stroke={SUBJECTS.chemistry.hex} strokeWidth={2} />
-                        <Line type="monotone" dataKey="combinedMaths" name="Combined Maths" stroke={SUBJECTS["combined-mathematics"].hex} strokeWidth={2} />
+                        <Line type="monotone" dataKey="pureMaths" name="Pure Maths" stroke={SUBJECTS["pure-mathematics"].hex} strokeWidth={2} />
+                        <Line type="monotone" dataKey="appliedMaths" name="Applied Maths" stroke={SUBJECTS["applied-mathematics"].hex} strokeWidth={2} />
                       </LineChart>
                     )}
                   </ResponsiveContainer>

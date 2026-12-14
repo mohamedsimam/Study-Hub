@@ -68,7 +68,7 @@ export async function PATCH(req: Request) {
   try {
     const profileId = auth.profile.id;
     const body = (await req.json()) as {
-      type: "activity" | "manual_study" | "sleep" | "notes";
+      type: "activity" | "manual_study" | "sleep" | "notes" | "batch";
       date: string;
       activityKey?: string;
       completed?: boolean;
@@ -80,13 +80,36 @@ export async function PATCH(req: Request) {
       eveningSleepMinutes?: number;
       nightSleepMinutes?: number;
       sleepingTime?: string;
+      activities?: Array<{
+        activityKey: string;
+        completed?: boolean;
+        actualTime?: string;
+      }>;
+      manualStudy?: Array<{
+        subjectId: string;
+        category: StudyCategory;
+        durationMinutes: number;
+      }>;
+      sleep?: {
+        eveningSleepMinutes?: number;
+        nightSleepMinutes?: number;
+        sleepingTime?: string;
+      };
     };
 
     const repo = getRepository();
     const date = body.date || toColomboDateString();
 
     let updated;
-    if (body.type === "activity") {
+    if (body.type === "batch") {
+      updated = await repo.saveDailyRecordBatch(profileId, {
+        date,
+        activities: body.activities,
+        manualStudy: body.manualStudy,
+        sleep: body.sleep,
+        notes: body.notes,
+      });
+    } else if (body.type === "activity") {
       if (!body.activityKey) throw new Error("activityKey is required.");
       updated = await repo.updateDailyActivity(profileId, {
         date,

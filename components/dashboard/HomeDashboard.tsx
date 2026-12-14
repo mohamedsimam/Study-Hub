@@ -421,6 +421,11 @@ export function HomeDashboard() {
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <SubjectBadge slug={task.subjectSlug} />
+                            {task.revisionStage && (
+                              <span className="inline-flex items-center rounded-full border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                                3-4-7 #{task.revisionStage}
+                              </span>
+                            )}
                             <PriorityBadge priority={task.priority} />
                           </div>
                           <div className="mt-1.5 text-[11px] text-[var(--text-muted)] truncate">
