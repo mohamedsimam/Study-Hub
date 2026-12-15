@@ -234,11 +234,19 @@ export function ExamAnalyticsView() {
                     data={activeSubjectStat.exams.map((e) => ({
                       date: e.examDate,
                       name: e.name,
+                      label: `${e.name} — ${e.examDate}`,
                       percentage: e.percentage,
                     }))}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
-                    <XAxis dataKey="date" stroke="#94a3b8" fontSize={11} />
+                    <XAxis
+                      dataKey="label"
+                      stroke="#94a3b8"
+                      fontSize={11}
+                      angle={-30}
+                      textAnchor="end"
+                      height={70}
+                    />
                     <YAxis domain={[0, 100]} stroke="#94a3b8" fontSize={11} />
                     <Tooltip />
                     <Line

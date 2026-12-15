@@ -543,3 +543,192 @@ describe("LocalRepository Multi-Profile Auth & End-to-End Integration", () => {
     ).toBe(false);
   });
 });
+
+describe("Task Start Dates, Auto-Activation & Chapter Completion Sync", () => {
+  const dataFile = path.join(
+    process.cwd(),
+    "data",
+    "study-hub-test-startdates.json"
+  );
+
+  beforeEach(async () => {
+    process.env.STUDY_HUB_DATA_FILE = dataFile;
+    await fs.rm(dataFile, { force: true });
+  });
+
+  afterAll(async () => {
+    delete process.env.STUDY_HUB_DATA_FILE;
+    await fs.rm(dataFile, { force: true });
+  });
+
+  it("persists start dates and auto-activates tasks whose start date has arrived", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "06");
+    const ws = await repo.getAcademicWorkspace(user.id);
+    const physics = ws.subjects.find((s) => s.slug === "physics")!;
+    const term1 = ws.terms.find((t) => t.termNumber === 1)!;
+    const term2 = ws.terms.find((t) => t.termNumber === 2)!;
+    const today = toColomboDateString();
+    const future = addDaysToDateString(today, 5);
+
+    // Future start date: saved as not_started and stays that way on reads.
+    const futureTask = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      title: "Future start task",
+      startDate: future,
+      dueDate: addDaysToDateString(future, 2),
+    });
+    expect(futureTask.startDate).toBe(future);
+    expect(futureTask.status).toBe("not_started");
+    const wsAfterFuture = await repo.getAcademicWorkspace(user.id);
+    expect(
+      wsAfterFuture.tasks.find((t) => t.id === futureTask.id)!.status
+    ).toBe("not_started");
+
+    // Start date already due at creation: activates immediately (status + term).
+    const dueNow = await repo.createTask(user.id, {
+      termId: term2.id,
+      subjectId: physics.id,
+      title: "Start today task",
+      startDate: today,
+    });
+    expect(dueNow.startDate).toBe(today);
+    expect(dueNow.status).toBe("in_progress");
+    const wsAfterDueNow = await repo.getAcademicWorkspace(user.id);
+    expect(
+      wsAfterDueNow.terms.find((t) => t.termNumber === 2)!.status
+    ).toBe("active");
+
+    // Explicit not_started with a past start date: flipped on the next read
+    // (lazy auto-activation) and the change is persisted to disk.
+    const backdated = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      title: "Backdated task",
+      startDate: addDaysToDateString(today, -3),
+      status: "not_started",
+    });
+    expect(backdated.status).toBe("not_started");
+    const tasksAfterRead = await repo.listTasks(user.id);
+    expect(
+      tasksAfterRead.find((t) => t.id === backdated.id)!.status
+    ).toBe("in_progress");
+    const raw = JSON.parse(await fs.readFile(dataFile, "utf8")) as {
+      tasks: Array<{ id: string; status: string; startDate: string | null }>;
+    };
+    expect(raw.tasks.find((t) => t.id === backdated.id)!.status).toBe(
+      "in_progress"
+    );
+    const wsAfterBackdated = await repo.getAcademicWorkspace(user.id);
+    expect(
+      wsAfterBackdated.terms.find((t) => t.termNumber === 1)!.status
+    ).toBe("active");
+
+    // updateTask round-trips startDate.
+    const newStart = addDaysToDateString(today, 1);
+    const updated = await repo.updateTask(user.id, futureTask.id, {
+      startDate: newStart,
+    });
+    expect(updated.startDate).toBe(newStart);
+    const cleared = await repo.updateTask(user.id, futureTask.id, {
+      startDate: null,
+    });
+    expect(cleared.startDate).toBeNull();
+
+    // Tasks without a start date are never auto-activated.
+    const plain = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      title: "No start date",
+      status: "not_started",
+    });
+    const tasksFinal = await repo.listTasks(user.id);
+    expect(tasksFinal.find((t) => t.id === plain.id)!.status).toBe(
+      "not_started"
+    );
+    expect(plain.startDate).toBeNull();
+  });
+
+  it("auto-completes linked non-revision tasks when a chapter is completed", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "07");
+    const ws = await repo.getAcademicWorkspace(user.id);
+    const physics = ws.subjects.find((s) => s.slug === "physics")!;
+    const term1 = ws.terms.find((t) => t.termNumber === 1)!;
+    const ts = ws.termSubjects.find(
+      (item) => item.termId === term1.id && item.subjectId === physics.id
+    )!;
+
+    const chapter = await repo.createChapter(user.id, {
+      termSubjectId: ts.id,
+      sectionKey: "main",
+      name: "Waves — Oscillations",
+    });
+    const otherChapter = await repo.createChapter(user.id, {
+      termSubjectId: ts.id,
+      sectionKey: "main",
+      name: "Optics",
+    });
+
+    const linked = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      chapterId: chapter.id,
+      title: "Chapter work",
+      status: "in_progress",
+    });
+    const unlinked = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      chapterId: otherChapter.id,
+      title: "Other chapter work",
+      status: "in_progress",
+    });
+    const general = await repo.createTask(user.id, {
+      termId: term1.id,
+      subjectId: physics.id,
+      title: "General task",
+      status: "in_progress",
+    });
+
+    const completedOn = toColomboDateString();
+    const done = await repo.updateChapter(user.id, chapter.id, {
+      learningStatus: "completed",
+      completedDate: completedOn,
+    });
+    expect(done.learningStatus).toBe("completed");
+    expect(done.completedDate).toBe(completedOn);
+
+    let tasks = await repo.listTasks(user.id);
+    const linkedAfter = tasks.find((t) => t.id === linked.id)!;
+    expect(linkedAfter.status).toBe("completed");
+    expect(linkedAfter.completedAt).toBeTruthy();
+    expect(tasks.find((t) => t.id === unlinked.id)!.status).toBe("in_progress");
+    expect(tasks.find((t) => t.id === general.id)!.status).toBe("in_progress");
+
+    // 3-4-7 Stage 1 task is created for the chapter but is NOT auto-completed.
+    const rev1 = tasks.find(
+      (t) => t.revisionChapterId === chapter.id && t.revisionStage === 1
+    );
+    expect(rev1).toBeDefined();
+    expect(rev1!.status).toBe("not_started");
+    expect(rev1!.startDate).toBeNull();
+
+    // Re-completing is idempotent: no duplicate Stage 1, linked stays completed.
+    await repo.updateChapter(user.id, chapter.id, {
+      learningStatus: "completed",
+      completedDate: completedOn,
+    });
+    tasks = await repo.listTasks(user.id);
+    expect(
+      tasks.filter(
+        (t) => t.revisionChapterId === chapter.id && t.revisionStage === 1
+      )
+    ).toHaveLength(1);
+    expect(tasks.find((t) => t.id === linked.id)!.status).toBe("completed");
+    expect(tasks.find((t) => t.id === linked.id)!.completedAt).toBe(
+      linkedAfter.completedAt
+    );
+  });
+});

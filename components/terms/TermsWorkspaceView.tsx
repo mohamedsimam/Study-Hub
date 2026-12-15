@@ -44,6 +44,7 @@ import {
 } from "@/lib/constants/subjects";
 import { toColomboDateString } from "@/lib/date/colombo";
 import type { AcademicWorkspaceData } from "@/lib/db/repository";
+import { useLiveRefresh } from "@/hooks/useLiveRefresh";
 import type {
   ChapterLearningStatus,
   ChapterRecord,
@@ -77,6 +78,7 @@ export function TermsWorkspaceView() {
 
   // Unit & Chapter state
   const [newUnitName, setNewUnitName] = useState("");
+  const [newUnitNumber, setNewUnitNumber] = useState("");
   const [chapterDraftByUnit, setChapterDraftByUnit] = useState<
     Record<string, string>
   >({});
@@ -101,6 +103,7 @@ export function TermsWorkspaceView() {
   const [modalTaskCategoryId, setModalTaskCategoryId] = useState("");
   const [modalTaskPriority, setModalTaskPriority] =
     useState<TaskPriority>("medium");
+  const [modalTaskStartDate, setModalTaskStartDate] = useState("");
   const [modalTaskDueDate, setModalTaskDueDate] = useState("");
   const [modalTaskDesc, setModalTaskDesc] = useState("");
 
@@ -112,6 +115,7 @@ export function TermsWorkspaceView() {
   const [taskChapterId, setTaskChapterId] = useState("");
   const [taskPracticeCatId, setTaskPracticeCatId] = useState("");
   const [taskPriority, setTaskPriority] = useState<TaskPriority>("medium");
+  const [taskStartDate, setTaskStartDate] = useState("");
   const [taskDueDate, setTaskDueDate] = useState("");
   const [termTaskSubjectFilter, setTermTaskSubjectFilter] = useState("all");
 
@@ -156,6 +160,9 @@ export function TermsWorkspaceView() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadWorkspace]);
+
+  // Keep task statuses (start-date auto-activation, overdue, chapter sync) fresh.
+  useLiveRefresh(loadWorkspace, 20000);
 
   const todayDate = toColomboDateString();
   const termSummaries = workspace
@@ -267,7 +274,8 @@ export function TermsWorkspaceView() {
   const handleAddUnit = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionError("");
-    if (!newUnitName.trim()) {
+    const rawName = newUnitName.trim();
+    if (!rawName) {
       setActionError("Please enter a unit name before adding.");
       return;
     }
@@ -277,6 +285,13 @@ export function TermsWorkspaceView() {
       );
       return;
     }
+    // Optional unit number chosen by the user (e.g. 01, 02, 03). No default numbering.
+    const unitNo = newUnitNumber.trim();
+    let unitName = rawName;
+    if (unitNo && !/^unit\s/i.test(rawName)) {
+      const padded = /^\d+$/.test(unitNo) ? unitNo.padStart(2, "0") : unitNo;
+      unitName = `Unit ${padded} — ${rawName}`;
+    }
     setBusyKey("add-unit");
     try {
       const res = await fetch("/api/chapter-units", {
@@ -285,7 +300,7 @@ export function TermsWorkspaceView() {
         body: JSON.stringify({
           termSubjectId: activeTermSubject.id,
           sectionKey: "main",
-          name: newUnitName.trim(),
+          name: unitName,
         }),
       });
       if (!res.ok) {
@@ -293,6 +308,7 @@ export function TermsWorkspaceView() {
         return;
       }
       setNewUnitName("");
+      setNewUnitNumber("");
       await loadWorkspace();
     } catch {
       setActionError("Network error while creating unit.");
@@ -683,6 +699,10 @@ export function TermsWorkspaceView() {
     const subjectId = effectiveTaskSubjectId;
     if (!subjectId) return;
     setActionError("");
+    if (taskStartDate && taskDueDate && taskStartDate > taskDueDate) {
+      setActionError("Start Date must be on or before the Planned Finish Date.");
+      return;
+    }
 
     const res = await fetch("/api/tasks", {
       method: "POST",
@@ -695,6 +715,7 @@ export function TermsWorkspaceView() {
         title: taskTitle.trim(),
         description: taskDescription.trim(),
         priority: taskPriority,
+        startDate: taskStartDate || null,
         dueDate: taskDueDate || null,
       }),
     });
@@ -706,6 +727,7 @@ export function TermsWorkspaceView() {
     setTaskDescription("");
     setTaskChapterId("");
     setTaskPracticeCatId("");
+    setTaskStartDate("");
     setTaskDueDate("");
     setShowTermTaskForm(false);
     await loadWorkspace();
@@ -722,6 +744,16 @@ export function TermsWorkspaceView() {
     setActionError("");
     setBusyKey("modal-add-task");
     try {
+      if (
+        modalTaskStartDate &&
+        modalTaskDueDate &&
+        modalTaskStartDate > modalTaskDueDate
+      ) {
+        setActionError(
+          "Start Date must be on or before the Planned Finish Date."
+        );
+        return;
+      }
       const res = await fetch("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -733,6 +765,7 @@ export function TermsWorkspaceView() {
           title: modalTaskTitle.trim(),
           description: modalTaskDesc.trim(),
           priority: modalTaskPriority,
+          startDate: modalTaskStartDate || null,
           dueDate: modalTaskDueDate || null,
         }),
       });
@@ -742,6 +775,7 @@ export function TermsWorkspaceView() {
       }
       setModalTaskTitle("");
       setModalTaskDesc("");
+      setModalTaskStartDate("");
       setModalTaskDueDate("");
       if (!keepOpen) {
         setTaskModalChapterId(null);
@@ -1538,7 +1572,19 @@ export function TermsWorkspaceView() {
 
                   <div>
                     <label className="block mb-1 text-[var(--text-secondary)]">
-                      Due Date (optional)
+                      Start Date (optional)
+                    </label>
+                    <input
+                      type="date"
+                      value={taskStartDate}
+                      onChange={(e) => setTaskStartDate(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block mb-1 text-[var(--text-secondary)]">
+                      Planned Finish Date (optional)
                     </label>
                     <input
                       type="date"
@@ -1769,9 +1815,18 @@ export function TermsWorkspaceView() {
               >
                 <input
                   type="text"
+                  inputMode="numeric"
+                  value={newUnitNumber}
+                  onChange={(e) => setNewUnitNumber(e.target.value)}
+                  placeholder="No. (01)"
+                  aria-label="Unit number"
+                  className="w-20 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs outline-none focus:border-blue-500"
+                />
+                <input
+                  type="text"
                   value={newUnitName}
                   onChange={(e) => setNewUnitName(e.target.value)}
-                  placeholder="Step 1: Enter Unit name (e.g. Unit 01 — Mechanics)..."
+                  placeholder="Step 1: Enter Unit name (e.g. Mechanics)..."
                   className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs outline-none focus:border-blue-500"
                 />
                 <button
@@ -1876,9 +1931,6 @@ export function TermsWorkspaceView() {
                       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)]">
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="rounded-md bg-blue-600/15 px-2 py-0.5 text-[11px] font-bold text-blue-600 dark:text-blue-400">
-                              Unit {uIdx + 1}
-                            </span>
                             <h3 className="text-sm font-bold text-[var(--text-primary)]">
                               {unit.name}
                             </h3>
@@ -2102,7 +2154,7 @@ export function TermsWorkspaceView() {
                 placeholder="Task title (e.g. Solve 2019–2023 Past Paper Qs)..."
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
               />
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                 <select
                   value={modalTaskCategoryId}
                   onChange={(e) => setModalTaskCategoryId(e.target.value)}
@@ -2129,6 +2181,16 @@ export function TermsWorkspaceView() {
                 </select>
                 <input
                   type="date"
+                  aria-label="Start Date"
+                  title="Start Date"
+                  value={modalTaskStartDate}
+                  onChange={(e) => setModalTaskStartDate(e.target.value)}
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2"
+                />
+                <input
+                  type="date"
+                  aria-label="Planned Finish Date"
+                  title="Planned Finish Date"
                   value={modalTaskDueDate}
                   onChange={(e) => setModalTaskDueDate(e.target.value)}
                   className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2"

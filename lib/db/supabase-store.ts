@@ -423,6 +423,7 @@ function mapTask(row: Record<string, unknown>): TaskRecord {
     title: row.title as string,
     description: (row.description as string) ?? "",
     priority: row.priority as TaskPriority,
+    startDate: (row.start_date as string | null) ?? null,
     dueDate: (row.due_date as string | null) ?? null,
     status: row.status as TaskStatus,
     completedAt: (row.completed_at as string | null) ?? null,
@@ -490,6 +491,47 @@ async function activateTermIfNotStarted(
     .eq("id", termId)
     .eq("profile_id", profileId)
     .eq("status", "not_started");
+}
+
+// Lazily activates tasks whose planned start date has arrived (status ->
+// in_progress) and activates their terms. Best-effort: skipped silently if the
+// database has not run migration 004 yet (missing start_date column).
+async function activateDueStartTasksForProfile(
+  profileId: string
+): Promise<void> {
+  try {
+    const db = getSupabaseAdminClient();
+    const today = toColomboDateString();
+    const { data: dueRows, error: fetchErr } = await db
+      .from("tasks")
+      .select("id, term_id")
+      .eq("profile_id", profileId)
+      .eq("status", "not_started")
+      .not("start_date", "is", null)
+      .lte("start_date", today);
+    if (fetchErr || !dueRows || dueRows.length === 0) return;
+
+    const { error: updErr } = await db
+      .from("tasks")
+      .update({
+        status: "in_progress",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("profile_id", profileId)
+      .eq("status", "not_started")
+      .not("start_date", "is", null)
+      .lte("start_date", today);
+    if (updErr) return;
+
+    const termIds = [
+      ...new Set(dueRows.map((r) => r.term_id as string).filter(Boolean)),
+    ];
+    for (const termId of termIds) {
+      await activateTermIfNotStarted(profileId, termId);
+    }
+  } catch {
+    // Best-effort: never block task reads on auto-activation.
+  }
 }
 
 async function ensureDailyRecordInDb(
@@ -784,6 +826,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
 
   async getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot> {
     await ensureProfileWorkspaceSeeded(profileId);
+    await activateDueStartTasksForProfile(profileId);
     const db = getSupabaseAdminClient();
     const todayDate = toColomboDateString();
 
@@ -952,6 +995,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
 
   async getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData> {
     await ensureProfileWorkspaceSeeded(profileId);
+    await activateDueStartTasksForProfile(profileId);
     const db = getSupabaseAdminClient();
     const [
       { data: subjRows, error: subjErr },
@@ -1400,6 +1444,9 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
 
     const effectiveStatus =
       patch.learningStatus ?? (currentCh.learning_status as ChapterLearningStatus);
+    const justCompleted =
+      effectiveStatus === "completed" &&
+      (currentCh.learning_status as ChapterLearningStatus) !== "completed";
     let compDate: string | null =
       patch.completedDate !== undefined
         ? patch.completedDate || null
@@ -1465,6 +1512,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           description,
           priority: "high",
           due_date: rev1Due,
+          start_date: null,
           status: "not_started",
           completed_at: null,
         });
@@ -1476,6 +1524,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           .eq("id", existingRev1.id)
           .eq("profile_id", profileId);
         if (revUpdErr) throw wrapSupabaseError(revUpdErr, "3-4-7 revision 1 update");
+      }
+    }
+
+    // Chapter completion auto-completes its linked non-revision tasks.
+    if (justCompleted) {
+      const { error: cascadeErr } = await db
+        .from("tasks")
+        .update({
+          status: "completed",
+          completed_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq("profile_id", profileId)
+        .eq("chapter_id", data.id)
+        .is("revision_stage", null)
+        .neq("status", "completed");
+      if (cascadeErr) {
+        throw wrapSupabaseError(cascadeErr, "chapter task completion cascade");
       }
     }
 
@@ -1514,6 +1580,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
 
   async listTasks(profileId: string): Promise<TaskRecord[]> {
     await ensureProfileWorkspaceSeeded(profileId);
+    await activateDueStartTasksForProfile(profileId);
     const db = getSupabaseAdminClient();
     const { data, error } = await db
       .from("tasks")
@@ -1536,13 +1603,19 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       title: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }
   ): Promise<TaskRecord> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const status = input.status ?? "not_started";
+    const startDate = input.startDate || null;
+    const status =
+      input.status ??
+      (startDate && startDate <= toColomboDateString()
+        ? "in_progress"
+        : "not_started");
     const { data, error } = await db
       .from("tasks")
       .insert({
@@ -1556,6 +1629,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         title: input.title.trim(),
         description: input.description ?? "",
         priority: input.priority ?? "medium",
+        start_date: startDate,
         due_date: input.dueDate || null,
         status,
         completed_at: status === "completed" ? new Date().toISOString() : null,
@@ -1581,6 +1655,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       title?: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }
@@ -1607,6 +1682,9 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     }
     if (patch.description !== undefined) payload.description = patch.description;
     if (patch.priority !== undefined) payload.priority = patch.priority;
+    if (patch.startDate !== undefined) {
+      payload.start_date = patch.startDate || null;
+    }
     if (patch.dueDate !== undefined) payload.due_date = patch.dueDate || null;
     if (patch.status !== undefined) {
       payload.status = patch.status;
@@ -1672,6 +1750,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
             description,
             priority: "high",
             due_date: addDaysToDateString(today, offsetDays),
+            start_date: null,
             status: "not_started",
             completed_at: null,
           },

@@ -326,6 +326,7 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
           ...t,
           revisionChapterId: t.revisionChapterId ?? null,
           revisionStage: t.revisionStage ?? null,
+          startDate: t.startDate ?? null,
         }))
       : [],
     timetableSessions: Array.isArray(raw.timetableSessions)
@@ -562,6 +563,52 @@ function activateTermIfNeeded(
   }
 }
 
+function activateDueStartTasks(
+  state: LocalDatabaseState,
+  profileId: string
+): boolean {
+  const today = toColomboDateString();
+  const now = new Date().toISOString();
+  const affectedTermIds = new Set<string>();
+  let changed = false;
+  for (const task of state.tasks) {
+    if (
+      task.profileId === profileId &&
+      task.status === "not_started" &&
+      task.startDate != null &&
+      task.startDate <= today
+    ) {
+      task.status = "in_progress";
+      task.updatedAt = now;
+      affectedTermIds.add(task.termId);
+      changed = true;
+    }
+  }
+  for (const termId of affectedTermIds) {
+    activateTermIfNeeded(state, profileId, termId);
+  }
+  return changed;
+}
+
+async function activateDueStartTasksForProfile(
+  profileId: string
+): Promise<void> {
+  const run = async () => {
+    const state = await readState();
+    if (!activateDueStartTasks(state, profileId)) return;
+    const dataFile = resolveDataFile();
+    await ensureLocalDataDir(dataFile);
+    await fs.writeFile(
+      /*turbopackIgnore: true*/ dataFile,
+      JSON.stringify(state, null, 2),
+      "utf8"
+    );
+  };
+  const next = writeQueue.then(run, run);
+  writeQueue = next.catch(() => undefined);
+  await next;
+}
+
 function ensureDailyRecordRow(
   state: LocalDatabaseState,
   profileId: string,
@@ -774,6 +821,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
   }
 
   async getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot> {
+    await activateDueStartTasksForProfile(profileId);
     const state = await readState();
     const todayDate = toColomboDateString();
 
@@ -897,6 +945,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
   }
 
   async getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData> {
+    await activateDueStartTasksForProfile(profileId);
     const state = await readState();
     return {
       subjects: state.subjects,
@@ -1310,6 +1359,24 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         const compDate =
           patch.completedDate || ch.completedDate || toColomboDateString();
         ch.completedDate = compDate;
+
+        // Chapter completion auto-completes its linked non-revision tasks.
+        if (prevStatus !== "completed") {
+          const nowIso = new Date().toISOString();
+          for (const t of state.tasks) {
+            if (
+              t.profileId === profileId &&
+              t.chapterId === ch.id &&
+              t.revisionStage === null &&
+              t.status !== "completed"
+            ) {
+              t.status = "completed";
+              t.completedAt = nowIso;
+              t.updatedAt = nowIso;
+            }
+          }
+        }
+
         if (ts) {
           activateTermIfNeeded(state, profileId, ts.termId);
           const existingRev1 = state.tasks.find(
@@ -1337,6 +1404,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
               description,
               priority: "high",
               dueDate: rev1Due,
+              startDate: null,
               status: "not_started",
               completedAt: null,
               createdAt: now,
@@ -1412,6 +1480,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
   }
 
   async listTasks(profileId: string): Promise<TaskRecord[]> {
+    await activateDueStartTasksForProfile(profileId);
     const state = await readState();
     return state.tasks
       .filter((t) => t.profileId === profileId)
@@ -1430,13 +1499,19 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       title: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }
   ): Promise<TaskRecord> {
     return mutateState((state) => {
       const now = new Date().toISOString();
-      const status = input.status ?? "not_started";
+      const startDate = input.startDate ?? null;
+      const status =
+        input.status ??
+        (startDate && startDate <= toColomboDateString()
+          ? "in_progress"
+          : "not_started");
       const task: WithProfile<TaskRecord> = {
         id: crypto.randomUUID(),
         profileId,
@@ -1449,6 +1524,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         title: input.title.trim(),
         description: input.description ?? "",
         priority: input.priority ?? "medium",
+        startDate,
         dueDate: input.dueDate ?? null,
         status,
         completedAt: status === "completed" ? now : null,
@@ -1476,6 +1552,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       title?: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }
@@ -1498,6 +1575,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       }
       if (patch.description !== undefined) task.description = patch.description;
       if (patch.priority !== undefined) task.priority = patch.priority;
+      if (patch.startDate !== undefined) task.startDate = patch.startDate;
       if (patch.dueDate !== undefined) task.dueDate = patch.dueDate;
       if (patch.status !== undefined) {
         task.status = patch.status;
@@ -1544,6 +1622,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
               description,
               priority: "high",
               dueDate: addDaysToDateString(today, offsetDays),
+              startDate: null,
               status: "not_started",
               completedAt: null,
               createdAt: now,

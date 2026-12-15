@@ -23,7 +23,7 @@ Generate the combined Supabase SQL setup script if needed:
 node scripts/write-supabase-setup.mjs
 ```
 
-Run `data/supabase-setup.sql` (or `supabase/migrations/001_initial_schema.sql` followed by `supabase/migrations/002_profiles_and_auth.sql`) in your Supabase SQL Editor.
+Run `data/supabase-setup.sql` (or, in order: `supabase/migrations/001_initial_schema.sql`, `002_profiles_and_auth.sql`, `003_units_subchapters_347_maths_split.sql`, `004_task_start_date.sql`) in your Supabase SQL Editor. All migrations are idempotent (safe to re-run).
 
 ## Deploying from GitHub to Netlify
 

@@ -14,7 +14,13 @@ import { getRepository } from "@/lib/db";
 
 export interface GeneratedReminder {
   id: string;
-  kind: "overdue_task" | "pending_task" | "exam" | "timetable" | "study_session";
+  kind:
+    | "overdue_task"
+    | "pending_task"
+    | "started_task"
+    | "exam"
+    | "timetable"
+    | "study_session";
   title: string;
   detail: string;
   severity: "urgent" | "warning" | "info";
@@ -61,6 +67,23 @@ export async function GET() {
 
     if (preferences.pendingTaskReminders) {
       for (const task of workspace.tasks) {
+        // "Active now": the planned start date has arrived and the task is live.
+        if (
+          task.startDate === today &&
+          task.status !== "completed" &&
+          task.status !== "not_started"
+        ) {
+          reminders.push({
+            id: `started-${task.id}`,
+            kind: "started_task",
+            title: `Active Now: ${task.title}`,
+            detail: `${subjMap.get(task.subjectId) ?? "Subject"} · Started ${task.startDate}${
+              task.dueDate ? ` · Due ${task.dueDate}` : ""
+            }`,
+            severity: "info",
+            href: "/tasks?filter=pending",
+          });
+        }
         if (
           task.status !== "completed" &&
           task.dueDate &&

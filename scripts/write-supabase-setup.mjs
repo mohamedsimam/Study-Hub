@@ -56,6 +56,10 @@ const schema3 = fs.readFileSync(
   path.join(root, "supabase", "migrations", "003_units_subchapters_347_maths_split.sql"),
   "utf8"
 );
+const schema4 = fs.readFileSync(
+  path.join(root, "supabase", "migrations", "004_task_start_date.sql"),
+  "utf8"
+);
 
 const access = `
 -- Private gate so the publishable key alone cannot read or write these tables.
@@ -117,7 +121,7 @@ END $$;
 fs.mkdirSync(path.join(root, "data"), { recursive: true });
 fs.writeFileSync(
   setupSqlPath,
-  `${schema1}\n${schema2}\n${schema3}\n${access}`,
+  `${schema1}\n${schema2}\n${schema3}\n${schema4}\n${access}`,
   "utf8"
 );
 console.log("wrote data/supabase-setup.sql");

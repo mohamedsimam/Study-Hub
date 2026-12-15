@@ -172,6 +172,7 @@ export interface StudyHubRepository {
       title: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }
@@ -187,6 +188,7 @@ export interface StudyHubRepository {
       title?: string;
       description?: string;
       priority?: TaskPriority;
+      startDate?: string | null;
       dueDate?: string | null;
       status?: TaskStatus;
     }

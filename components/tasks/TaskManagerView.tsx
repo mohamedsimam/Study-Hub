@@ -89,6 +89,7 @@ export function TaskManagerView() {
           description: "",
           priority: "medium",
           status: "not_started",
+          startDate: null,
           dueDate: toColomboDateString(),
         });
       }
@@ -190,6 +191,14 @@ export function TaskManagerView() {
 
     setSaving(true);
     try {
+      const startDate = modalTask.startDate || null;
+      const dueDate = modalTask.dueDate || null;
+      if (startDate && dueDate && startDate > dueDate) {
+        setError(
+          "Start Date must be on or before the Planned Finish Date."
+        );
+        return;
+      }
       const payload = {
         termId,
         subjectId,
@@ -198,7 +207,8 @@ export function TaskManagerView() {
         title: modalTask.title.trim(),
         description: modalTask.description ?? "",
         priority: (modalTask.priority ?? "medium") as TaskPriority,
-        dueDate: modalTask.dueDate || null,
+        startDate,
+        dueDate,
         status: (modalTask.status ?? "not_started") as TaskStatus,
       };
       const res = modalTask.id
@@ -620,7 +630,24 @@ export function TaskManagerView() {
 
               <div>
                 <label className="block mb-1 text-[var(--text-secondary)]">
-                  Due Date (reschedulable)
+                  Start Date
+                </label>
+                <input
+                  type="date"
+                  value={modalTask.startDate ?? ""}
+                  onChange={(e) =>
+                    setModalTask({
+                      ...modalTask,
+                      startDate: e.target.value || null,
+                    })
+                  }
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="block mb-1 text-[var(--text-secondary)]">
+                  Planned Finish Date (reschedulable)
                 </label>
                 <input
                   type="date"

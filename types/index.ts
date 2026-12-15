@@ -91,6 +91,7 @@ export interface TaskRecord {
   title: string;
   description: string;
   priority: TaskPriority;
+  startDate: string | null;
   dueDate: string | null;
   status: TaskStatus;
   completedAt: string | null;
