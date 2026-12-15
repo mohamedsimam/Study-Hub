@@ -480,6 +480,24 @@ describe("LocalRepository Multi-Profile Auth & End-to-End Integration", () => {
     expect(sub1.parentChapterId).toBe(ch1.id);
     expect(sub1.unitId).toBe(unit1.id);
 
+    // Sequential & concurrent categoryCompletionsPatch merges multiple checkbox ticks cleanly
+    await Promise.all([
+      repo.updateChapter(user.id, ch1.id, {
+        categoryCompletionsPatch: { [pureCats[0].id]: true },
+      }),
+      repo.updateChapter(user.id, ch1.id, {
+        categoryCompletionsPatch: { [pureCats[1].id]: true },
+      }),
+      repo.updateChapter(user.id, ch1.id, {
+        categoryCompletionsPatch: { [pureCats[2].id]: true },
+      }),
+    ]);
+    const wsAfterTicks = await repo.getAcademicWorkspace(user.id);
+    const tickedCh = wsAfterTicks.chapters.find((c) => c.id === ch1.id)!;
+    expect(tickedCh.categoryCompletions[pureCats[0].id]).toBe(true);
+    expect(tickedCh.categoryCompletions[pureCats[1].id]).toBe(true);
+    expect(tickedCh.categoryCompletions[pureCats[2].id]).toBe(true);
+
     // 4. 3-4-7 Spaced Repetition Learning Method
     const completedOn = "2026-12-10";
     const completedCh = await repo.updateChapter(user.id, ch1.id, {

@@ -82,7 +82,11 @@ function wrapSupabaseError(err: { code?: string; message: string }, context: str
       `Supabase RLS blocked ${context}. Run the updated data/supabase-setup.sql in your Supabase SQL Editor (or set SUPABASE_SERVICE_ROLE_KEY in .env.local).`
     );
   }
-  if (/column .*(profile_id|unit_id|parent_chapter_id|revision_chapter_id|completed_date).* does not exist/i.test(err.message)) {
+  if (
+    /subjects_slug_check|column .*(profile_id|unit_id|parent_chapter_id|revision_chapter_id|completed_date).* does not exist/i.test(
+      err.message
+    )
+  ) {
     return new Error(
       "Your Supabase database needs Migration 003 (Units, Subchapters, 3-4-7 Revisions, and Pure/Applied Maths). Open Supabase SQL Editor and run data/supabase-setup.sql."
     );
@@ -950,14 +954,14 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const [
-      { data: subjRows },
-      { data: termRows },
-      { data: tsRows },
-      { data: catRows },
-      { data: unitRows },
-      { data: chRows },
-      { data: taskRows },
-      { data: sessRows },
+      { data: subjRows, error: subjErr },
+      { data: termRows, error: termErr },
+      { data: tsRows, error: tsErr },
+      { data: catRows, error: catErr },
+      { data: unitRows, error: unitErr },
+      { data: chRows, error: chErr },
+      { data: taskRows, error: taskErr },
+      { data: sessRows, error: sessErr },
     ] = await Promise.all([
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
       db
@@ -984,6 +988,15 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       db.from("tasks").select("*").eq("profile_id", profileId),
       db.from("study_sessions").select("*").eq("profile_id", profileId),
     ]);
+
+    if (subjErr) throw wrapSupabaseError(subjErr, "subjects");
+    if (termErr) throw wrapSupabaseError(termErr, "terms");
+    if (tsErr) throw wrapSupabaseError(tsErr, "term_subjects");
+    if (catErr) throw wrapSupabaseError(catErr, "chapter_practice_categories");
+    if (unitErr) throw wrapSupabaseError(unitErr, "chapter_units");
+    if (chErr) throw wrapSupabaseError(chErr, "chapters");
+    if (taskErr) throw wrapSupabaseError(taskErr, "tasks");
+    if (sessErr) throw wrapSupabaseError(sessErr, "study_sessions");
 
     return {
       subjects: (subjRows ?? [])
@@ -1241,7 +1254,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   ): Promise<void> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    await Promise.all(
+    const results = await Promise.all(
       orderedIds.map((id, idx) =>
         db
           .from("chapter_units")
@@ -1250,6 +1263,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           .eq("profile_id", profileId)
       )
     );
+    const firstErr = results.find((r) => r.error)?.error;
+    if (firstErr) throw wrapSupabaseError(firstErr, "chapter_units reorder");
   }
 
   async deleteChapterUnit(profileId: string, id: string): Promise<void> {
@@ -1278,23 +1293,25 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const sectionKey = input.sectionKey ?? "main";
-    let resolvedUnitId = input.unitId ?? null;
-    if (input.parentChapterId && !resolvedUnitId) {
+    let resolvedUnitId = input.unitId || null;
+    const parentChapterId = input.parentChapterId || null;
+    if (parentChapterId && !resolvedUnitId) {
       const { data: parentRow } = await db
         .from("chapters")
         .select("unit_id")
-        .eq("id", input.parentChapterId)
+        .eq("id", parentChapterId)
         .eq("profile_id", profileId)
         .maybeSingle();
       resolvedUnitId = (parentRow?.unit_id as string | null) ?? null;
     }
 
-    const { data: existing } = await db
+    const { data: existing, error: exErr } = await db
       .from("chapters")
       .select("sort_order")
       .eq("profile_id", profileId)
       .eq("term_subject_id", input.termSubjectId)
       .eq("section_key", sectionKey);
+    if (exErr) throw wrapSupabaseError(exErr, "chapters sort lookup");
     const maxOrder = (existing ?? []).reduce(
       (m, r) => Math.max(m, r.sort_order as number),
       0
@@ -1307,12 +1324,12 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         term_subject_id: input.termSubjectId,
         section_key: sectionKey,
         unit_id: resolvedUnitId,
-        parent_chapter_id: input.parentChapterId ?? null,
+        parent_chapter_id: parentChapterId,
         name: input.name.trim(),
         learning_status: "not_started",
         completed_date: null,
         notes: input.notes ?? "",
-        target_date: input.targetDate ?? null,
+        target_date: input.targetDate || null,
         sort_order: maxOrder + 1,
         category_completions: {},
       })
@@ -1335,22 +1352,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       targetDate?: string | null;
       sortOrder?: number;
       categoryCompletions?: Record<string, boolean>;
+      categoryCompletionsPatch?: Record<string, boolean>;
     }
   ): Promise<ChapterRecord> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const { data: currentCh } = await db
+    const { data: currentCh, error: chFetchErr } = await db
       .from("chapters")
       .select("*")
       .eq("id", id)
       .eq("profile_id", profileId)
-      .single();
+      .maybeSingle();
+    if (chFetchErr) throw wrapSupabaseError(chFetchErr, "chapter fetch");
     if (!currentCh) throw new Error("Chapter not found.");
 
     const payload: Record<string, unknown> = {};
-    if (patch.unitId !== undefined) payload.unit_id = patch.unitId;
+    if (patch.unitId !== undefined) payload.unit_id = patch.unitId || null;
     if (patch.parentChapterId !== undefined) {
-      payload.parent_chapter_id = patch.parentChapterId;
+      payload.parent_chapter_id = patch.parentChapterId || null;
     }
     if (patch.name !== undefined && patch.name.trim()) {
       payload.name = patch.name.trim();
@@ -1359,34 +1378,49 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       payload.learning_status = patch.learningStatus;
     }
     if (patch.completedDate !== undefined) {
-      payload.completed_date = patch.completedDate;
+      payload.completed_date = patch.completedDate || null;
     }
     if (patch.notes !== undefined) payload.notes = patch.notes;
-    if (patch.targetDate !== undefined) payload.target_date = patch.targetDate;
+    if (patch.targetDate !== undefined) {
+      payload.target_date = patch.targetDate || null;
+    }
     if (patch.sortOrder !== undefined) payload.sort_order = patch.sortOrder;
+
+    let mergedCompletions: Record<string, boolean> | null = null;
     if (patch.categoryCompletions !== undefined) {
-      payload.category_completions = patch.categoryCompletions;
+      mergedCompletions = patch.categoryCompletions;
+      payload.category_completions = mergedCompletions;
+    } else if (patch.categoryCompletionsPatch !== undefined) {
+      mergedCompletions = {
+        ...((currentCh.category_completions as Record<string, boolean>) ?? {}),
+        ...patch.categoryCompletionsPatch,
+      };
+      payload.category_completions = mergedCompletions;
     }
 
     const effectiveStatus =
       patch.learningStatus ?? (currentCh.learning_status as ChapterLearningStatus);
     let compDate: string | null =
       patch.completedDate !== undefined
-        ? patch.completedDate
+        ? patch.completedDate || null
         : ((currentCh.completed_date as string | null) ?? null);
     if (effectiveStatus === "completed" && !compDate) {
       compDate = toColomboDateString();
       payload.completed_date = compDate;
     }
 
-    const { data, error } = await db
-      .from("chapters")
-      .update(payload)
-      .eq("id", id)
-      .eq("profile_id", profileId)
-      .select("*")
-      .single();
-    if (error) throw wrapSupabaseError(error, "chapter update");
+    let data = currentCh;
+    if (Object.keys(payload).length > 0) {
+      const { data: updatedRow, error } = await db
+        .from("chapters")
+        .update(payload)
+        .eq("id", id)
+        .eq("profile_id", profileId)
+        .select("*")
+        .single();
+      if (error) throw wrapSupabaseError(error, "chapter update");
+      data = updatedRow;
+    }
 
     const { data: ts } = await db
       .from("term_subjects")
@@ -1396,8 +1430,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .single();
 
     if (
-      patch.categoryCompletions &&
-      Object.values(patch.categoryCompletions).some(Boolean) &&
+      mergedCompletions &&
+      Object.values(mergedCompletions).some(Boolean) &&
       ts?.term_id
     ) {
       await activateTermIfNotStarted(profileId, ts.term_id);
@@ -1419,7 +1453,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       const rev1Due = addDaysToDateString(compDate, offsetDays);
 
       if (!existingRev1) {
-        await db.from("tasks").insert({
+        const { error: revErr } = await db.from("tasks").insert({
           profile_id: profileId,
           term_id: ts.term_id,
           subject_id: ts.subject_id,
@@ -1434,12 +1468,14 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           status: "not_started",
           completed_at: null,
         });
+        if (revErr) throw wrapSupabaseError(revErr, "3-4-7 revision 1 insert");
       } else if (patch.completedDate && existingRev1.status !== "completed") {
-        await db
+        const { error: revUpdErr } = await db
           .from("tasks")
           .update({ due_date: rev1Due, description })
           .eq("id", existingRev1.id)
           .eq("profile_id", profileId);
+        if (revUpdErr) throw wrapSupabaseError(revUpdErr, "3-4-7 revision 1 update");
       }
     }
 
@@ -1452,7 +1488,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   ): Promise<void> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    await Promise.all(
+    const results = await Promise.all(
       orderedIds.map((id, idx) =>
         db
           .from("chapters")
@@ -1461,6 +1497,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           .eq("profile_id", profileId)
       )
     );
+    const firstErr = results.find((r) => r.error)?.error;
+    if (firstErr) throw wrapSupabaseError(firstErr, "chapters reorder");
   }
 
   async deleteChapter(profileId: string, id: string): Promise<void> {
@@ -1511,14 +1549,14 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         profile_id: profileId,
         term_id: input.termId,
         subject_id: input.subjectId,
-        chapter_id: input.chapterId ?? null,
-        practice_category_id: input.practiceCategoryId ?? null,
-        revision_chapter_id: input.revisionChapterId ?? null,
+        chapter_id: input.chapterId || null,
+        practice_category_id: input.practiceCategoryId || null,
+        revision_chapter_id: input.revisionChapterId || null,
         revision_stage: input.revisionStage ?? null,
         title: input.title.trim(),
         description: input.description ?? "",
         priority: input.priority ?? "medium",
-        due_date: input.dueDate ?? null,
+        due_date: input.dueDate || null,
         status,
         completed_at: status === "completed" ? new Date().toISOString() : null,
       })
@@ -1560,16 +1598,16 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const payload: Record<string, unknown> = {};
     if (patch.termId !== undefined) payload.term_id = patch.termId;
     if (patch.subjectId !== undefined) payload.subject_id = patch.subjectId;
-    if (patch.chapterId !== undefined) payload.chapter_id = patch.chapterId;
+    if (patch.chapterId !== undefined) payload.chapter_id = patch.chapterId || null;
     if (patch.practiceCategoryId !== undefined) {
-      payload.practice_category_id = patch.practiceCategoryId;
+      payload.practice_category_id = patch.practiceCategoryId || null;
     }
     if (patch.title !== undefined && patch.title.trim()) {
       payload.title = patch.title.trim();
     }
     if (patch.description !== undefined) payload.description = patch.description;
     if (patch.priority !== undefined) payload.priority = patch.priority;
-    if (patch.dueDate !== undefined) payload.due_date = patch.dueDate;
+    if (patch.dueDate !== undefined) payload.due_date = patch.dueDate || null;
     if (patch.status !== undefined) {
       payload.status = patch.status;
       payload.completed_at =
@@ -1621,7 +1659,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         const { title, description, offsetDays } =
           getRevisionStageTitleAndDescription(nextStage, chName, today);
 
-        await db.from("tasks").upsert(
+        const { error: revNextErr } = await db.from("tasks").upsert(
           {
             profile_id: profileId,
             term_id: data.term_id,
@@ -1639,6 +1677,9 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
           },
           { onConflict: "profile_id,revision_chapter_id,revision_stage", ignoreDuplicates: true }
         );
+        if (revNextErr) {
+          throw wrapSupabaseError(revNextErr, `3-4-7 revision ${nextStage} upsert`);
+        }
       }
     }
 

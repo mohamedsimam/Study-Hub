@@ -75,17 +75,38 @@ export function HomeDashboard() {
 
   const toggleTaskCompletion = async (task: EnrichedTask) => {
     setTogglingId(task.id);
+    const nextStatus =
+      task.status === "completed" ? "not_started" : "completed";
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            tasks: prev.tasks.map((t) =>
+              t.id === task.id
+                ? {
+                    ...t,
+                    status: nextStatus,
+                    completedAt:
+                      nextStatus === "completed"
+                        ? new Date().toISOString()
+                        : null,
+                  }
+                : t
+            ),
+          }
+        : prev
+    );
     try {
-      const nextStatus =
-        task.status === "completed" ? "not_started" : "completed";
       const res = await fetch(`/api/tasks/${task.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: nextStatus }),
       });
-      if (res.ok) {
-        await loadDashboard();
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setError(body.error || "Failed to update task.");
       }
+      await loadDashboard();
     } finally {
       setTogglingId(null);
     }

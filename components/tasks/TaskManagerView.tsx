@@ -137,12 +137,43 @@ export function TaskManagerView() {
   const handleToggleStatus = async (task: TaskRecord) => {
     const nextStatus: TaskStatus =
       task.status === "completed" ? "not_started" : "completed";
-    await fetch(`/api/tasks/${task.id}`, {
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            tasks: prev.tasks.map((t) =>
+              t.id === task.id
+                ? {
+                    ...t,
+                    status: nextStatus,
+                    completedAt:
+                      nextStatus === "completed"
+                        ? new Date().toISOString()
+                        : null,
+                  }
+                : t
+            ),
+          }
+        : prev
+    );
+    const res = await fetch(`/api/tasks/${task.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status: nextStatus }),
     });
-    await load();
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      setError(errBody.error || "Failed to update task.");
+      await load();
+      return;
+    }
+    if (
+      nextStatus === "completed" &&
+      task.revisionChapterId &&
+      (task.revisionStage === 1 || task.revisionStage === 2)
+    ) {
+      await load();
+    }
   };
 
   const handleDelete = async (id: string) => {

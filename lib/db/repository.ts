@@ -152,6 +152,7 @@ export interface StudyHubRepository {
       targetDate?: string | null;
       sortOrder?: number;
       categoryCompletions?: Record<string, boolean>;
+      categoryCompletionsPatch?: Record<string, boolean>;
     }
   ): Promise<ChapterRecord>;
   reorderChapters(profileId: string, orderedIds: string[]): Promise<void>;

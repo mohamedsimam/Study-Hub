@@ -1253,6 +1253,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       targetDate?: string | null;
       sortOrder?: number;
       categoryCompletions?: Record<string, boolean>;
+      categoryCompletionsPatch?: Record<string, boolean>;
     }
   ): Promise<ChapterRecord> {
     return mutateState((state) => {
@@ -1262,9 +1263,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       if (!ch) throw new Error("Chapter not found.");
 
       const prevStatus = ch.learningStatus;
-      if (patch.unitId !== undefined) ch.unitId = patch.unitId;
+      if (patch.unitId !== undefined) ch.unitId = patch.unitId || null;
       if (patch.parentChapterId !== undefined) {
-        ch.parentChapterId = patch.parentChapterId;
+        ch.parentChapterId = patch.parentChapterId || null;
       }
       if (patch.name !== undefined && patch.name.trim()) {
         ch.name = patch.name.trim();
@@ -1273,13 +1274,13 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         ch.learningStatus = patch.learningStatus;
       }
       if (patch.completedDate !== undefined) {
-        ch.completedDate = patch.completedDate;
+        ch.completedDate = patch.completedDate || null;
       }
       if (patch.notes !== undefined) {
         ch.notes = patch.notes;
       }
       if (patch.targetDate !== undefined) {
-        ch.targetDate = patch.targetDate;
+        ch.targetDate = patch.targetDate || null;
       }
       if (patch.sortOrder !== undefined) {
         ch.sortOrder = patch.sortOrder;
@@ -1290,6 +1291,15 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       if (patch.categoryCompletions !== undefined) {
         ch.categoryCompletions = patch.categoryCompletions;
         const anyChecked = Object.values(patch.categoryCompletions).some(Boolean);
+        if (anyChecked && ts) {
+          activateTermIfNeeded(state, profileId, ts.termId);
+        }
+      } else if (patch.categoryCompletionsPatch !== undefined) {
+        ch.categoryCompletions = {
+          ...(ch.categoryCompletions ?? {}),
+          ...patch.categoryCompletionsPatch,
+        };
+        const anyChecked = Object.values(ch.categoryCompletions).some(Boolean);
         if (anyChecked && ts) {
           activateTermIfNeeded(state, profileId, ts.termId);
         }

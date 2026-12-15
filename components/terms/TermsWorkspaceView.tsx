@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -53,12 +54,23 @@ import type {
   TermRecord,
 } from "@/types";
 
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: string };
+    return body?.error || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function TermsWorkspaceView() {
   const [workspace, setWorkspace] = useState<AcademicWorkspaceData | null>(
     null
   );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openedTermId, setOpenedTermId] = useState<string | null>(null);
   const [selectedSubjectSlug, setSelectedSubjectSlug] =
     useState<ActiveSubjectSlug>("physics");
@@ -81,6 +93,17 @@ export function TermsWorkspaceView() {
     null
   );
 
+  // Chapter Tasks Modal (open directly from chapter table without scrolling away)
+  const [taskModalChapterId, setTaskModalChapterId] = useState<string | null>(
+    null
+  );
+  const [modalTaskTitle, setModalTaskTitle] = useState("");
+  const [modalTaskCategoryId, setModalTaskCategoryId] = useState("");
+  const [modalTaskPriority, setModalTaskPriority] =
+    useState<TaskPriority>("medium");
+  const [modalTaskDueDate, setModalTaskDueDate] = useState("");
+  const [modalTaskDesc, setModalTaskDesc] = useState("");
+
   // Inside-Term Task Adding state
   const [showTermTaskForm, setShowTermTaskForm] = useState(false);
   const [taskTitle, setTaskTitle] = useState("");
@@ -92,12 +115,16 @@ export function TermsWorkspaceView() {
   const [taskDueDate, setTaskDueDate] = useState("");
   const [termTaskSubjectFilter, setTermTaskSubjectFilter] = useState("all");
 
+  // Serialize rapid chapter & task checkbox clicks so multi-ticking never drops a tick
+  const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
+
   const loadWorkspace = useCallback(async () => {
     try {
       const res = await fetch("/api/academics", { cache: "no-store" });
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || "Failed to load academic terms.");
+        throw new Error(
+          await readApiError(res, "Failed to load academic terms.")
+        );
       }
       const json = (await res.json()) as AcademicWorkspaceData;
       setWorkspace(json);
@@ -209,8 +236,26 @@ export function TermsWorkspaceView() {
     (cat) => cat.termSubjectId === taskFormTermSubject?.id
   );
 
+  const modalChapter = taskModalChapterId
+    ? chapterById.get(taskModalChapterId) ?? null
+    : null;
+  const modalChapterTermSubject = modalChapter
+    ? (workspace?.termSubjects ?? []).find(
+        (ts) => ts.id === modalChapter.termSubjectId
+      )
+    : undefined;
+  const modalChapterCategories = modalChapter
+    ? (workspace?.practiceCategories ?? [])
+        .filter((c) => c.termSubjectId === modalChapter.termSubjectId)
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+    : [];
+  const modalChapterTasks = modalChapter
+    ? (workspace?.tasks ?? []).filter((t) => t.chapterId === modalChapter.id)
+    : [];
+
   const handleOpenTerm = (termId: string) => {
     setOpenedTermId(termId);
+    setActionError("");
     setShowTermTaskForm(false);
     setTermTaskSubjectFilter("all");
     if (activeSubject?.id) setTaskSubjectId(activeSubject.id);
@@ -221,54 +266,112 @@ export function TermsWorkspaceView() {
   // --- UNIT ACTIONS ---
   const handleAddUnit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUnitName.trim() || !activeTermSubject) return;
-    const res = await fetch("/api/chapter-units", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        termSubjectId: activeTermSubject.id,
-        sectionKey: "main",
-        name: newUnitName.trim(),
-      }),
-    });
-    if (res.ok) {
+    setActionError("");
+    if (!newUnitName.trim()) {
+      setActionError("Please enter a unit name before adding.");
+      return;
+    }
+    if (!activeTermSubject) {
+      setActionError(
+        `Could not find subject workspace for ${SUBJECTS[selectedSubjectSlug].name}. Please run data/supabase-setup.sql and reload.`
+      );
+      return;
+    }
+    setBusyKey("add-unit");
+    try {
+      const res = await fetch("/api/chapter-units", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          termSubjectId: activeTermSubject.id,
+          sectionKey: "main",
+          name: newUnitName.trim(),
+        }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to add unit."));
+        return;
+      }
       setNewUnitName("");
       await loadWorkspace();
+    } catch {
+      setActionError("Network error while creating unit.");
+    } finally {
+      setBusyKey(null);
     }
   };
 
   const handleSaveUnit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUnit || !editingUnit.name.trim()) return;
-    await fetch(`/api/chapter-units/${editingUnit.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: editingUnit.name.trim(),
-        notes: editingUnit.notes,
-      }),
-    });
-    setEditingUnit(null);
-    await loadWorkspace();
+    setActionError("");
+    try {
+      const res = await fetch(`/api/chapter-units/${editingUnit.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editingUnit.name.trim(),
+          notes: editingUnit.notes,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to update unit."));
+        return;
+      }
+      setEditingUnit(null);
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while saving unit.");
+    }
   };
 
   const handleMoveUnit = async (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
     if (targetIdx < 0 || targetIdx >= sectionUnits.length) return;
+    setActionError("");
     const ids = sectionUnits.map((u) => u.id);
     const [item] = ids.splice(index, 1);
     ids.splice(targetIdx, 0, item);
-    await fetch("/api/chapter-units", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderedIds: ids }),
+
+    // Optimistic reorder
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const orderMap = new Map(ids.map((id, i) => [id, i + 1]));
+      return {
+        ...prev,
+        chapterUnits: prev.chapterUnits.map((u) =>
+          orderMap.has(u.id) ? { ...u, sortOrder: orderMap.get(u.id)! } : u
+        ),
+      };
     });
-    await loadWorkspace();
+
+    try {
+      const res = await fetch("/api/chapter-units", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderedIds: ids }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to reorder units."));
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while reordering units.");
+    }
   };
 
   const handleDeleteUnit = async (id: string) => {
-    await fetch(`/api/chapter-units/${id}`, { method: "DELETE" });
-    await loadWorkspace();
+    setActionError("");
+    try {
+      const res = await fetch(`/api/chapter-units/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to delete unit."));
+        return;
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while deleting unit.");
+    }
   };
 
   // --- CHAPTER & SUBCHAPTER ACTIONS ---
@@ -277,22 +380,32 @@ export function TermsWorkspaceView() {
     unitId: string
   ) => {
     e.preventDefault();
+    setActionError("");
     const name = (chapterDraftByUnit[unitId] ?? "").trim();
     if (!name || !activeTermSubject) return;
-    const res = await fetch("/api/chapters", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        termSubjectId: activeTermSubject.id,
-        sectionKey: "main",
-        unitId,
-        parentChapterId: null,
-        name,
-      }),
-    });
-    if (res.ok) {
+    setBusyKey(`add-ch-${unitId}`);
+    try {
+      const res = await fetch("/api/chapters", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          termSubjectId: activeTermSubject.id,
+          sectionKey: "main",
+          unitId,
+          parentChapterId: null,
+          name,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to add chapter."));
+        return;
+      }
       setChapterDraftByUnit((prev) => ({ ...prev, [unitId]: "" }));
       await loadWorkspace();
+    } catch {
+      setActionError("Network error while creating chapter.");
+    } finally {
+      setBusyKey(null);
     }
   };
 
@@ -301,54 +414,110 @@ export function TermsWorkspaceView() {
     parentChapter: ChapterRecord
   ) => {
     e.preventDefault();
+    setActionError("");
     const name = subchapterDraft.trim();
     if (!name || !activeTermSubject) return;
-    const res = await fetch("/api/chapters", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        termSubjectId: activeTermSubject.id,
-        sectionKey: parentChapter.sectionKey,
-        unitId: parentChapter.unitId,
-        parentChapterId: parentChapter.id,
-        name,
-      }),
-    });
-    if (res.ok) {
+    setBusyKey(`add-sub-${parentChapter.id}`);
+    try {
+      const res = await fetch("/api/chapters", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          termSubjectId: activeTermSubject.id,
+          sectionKey: parentChapter.sectionKey,
+          unitId: parentChapter.unitId,
+          parentChapterId: parentChapter.id,
+          name,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to add subchapter."));
+        return;
+      }
       setSubchapterDraft("");
       setSubchapterParentId(null);
       await loadWorkspace();
+    } catch {
+      setActionError("Network error while creating subchapter.");
+    } finally {
+      setBusyKey(null);
     }
   };
 
-  const handleToggleChapterCategory = async (
+  // Optimistic + serialized per-checkbox atomic patch so rapid multi-ticking works reliably
+  const handleToggleChapterCategory = (
     chapter: ChapterRecord,
     categoryId: string
   ) => {
-    const nextMap = {
-      ...(chapter.categoryCompletions ?? {}),
-      [categoryId]: !(chapter.categoryCompletions?.[categoryId] === true),
-    };
-    await fetch(`/api/chapters/${chapter.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ categoryCompletions: nextMap }),
+    setActionError("");
+    const nextValue = !(chapter.categoryCompletions?.[categoryId] === true);
+
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        chapters: prev.chapters.map((c) =>
+          c.id === chapter.id
+            ? {
+                ...c,
+                categoryCompletions: {
+                  ...(c.categoryCompletions ?? {}),
+                  [categoryId]: nextValue,
+                },
+              }
+            : c
+        ),
+      };
     });
-    await loadWorkspace();
+
+    mutationChainRef.current = mutationChainRef.current.then(async () => {
+      try {
+        const res = await fetch(`/api/chapters/${chapter.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            categoryCompletionsPatch: { [categoryId]: nextValue },
+          }),
+        });
+        if (!res.ok) {
+          setActionError(
+            await readApiError(res, "Failed to save practice checkbox.")
+          );
+          await loadWorkspace();
+        }
+      } catch {
+        setActionError("Network error while saving practice checkbox.");
+        await loadWorkspace();
+      }
+    });
   };
 
   const handleToggleChapter347Complete = async (chapter: ChapterRecord) => {
+    setActionError("");
     const nextStatus: ChapterLearningStatus =
       chapter.learningStatus === "completed" ? "in_progress" : "completed";
-    await fetch(`/api/chapters/${chapter.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        learningStatus: nextStatus,
-        completedDate: nextStatus === "completed" ? todayDate : null,
-      }),
-    });
-    await loadWorkspace();
+    setBusyKey(`347-${chapter.id}`);
+    try {
+      const res = await fetch(`/api/chapters/${chapter.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          learningStatus: nextStatus,
+          completedDate: nextStatus === "completed" ? todayDate : null,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(
+          await readApiError(res, "Failed to update chapter completion.")
+        );
+        return;
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while updating chapter status.");
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleMoveSiblingChapters = async (
@@ -358,60 +527,110 @@ export function TermsWorkspaceView() {
   ) => {
     const targetIdx = index + direction;
     if (targetIdx < 0 || targetIdx >= siblings.length) return;
+    setActionError("");
     const ids = siblings.map((c) => c.id);
     const [item] = ids.splice(index, 1);
     ids.splice(targetIdx, 0, item);
-    await fetch("/api/chapters", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderedIds: ids }),
+
+    // Optimistic reorder
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const orderMap = new Map(ids.map((id, i) => [id, i + 1]));
+      return {
+        ...prev,
+        chapters: prev.chapters.map((c) =>
+          orderMap.has(c.id) ? { ...c, sortOrder: orderMap.get(c.id)! } : c
+        ),
+      };
     });
-    await loadWorkspace();
+
+    try {
+      const res = await fetch("/api/chapters", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderedIds: ids }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to reorder chapters."));
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while reordering chapters.");
+    }
   };
 
   const handleDeleteChapter = async (id: string) => {
-    await fetch(`/api/chapters/${id}`, { method: "DELETE" });
-    await loadWorkspace();
+    setActionError("");
+    try {
+      const res = await fetch(`/api/chapters/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to delete chapter."));
+        return;
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while deleting chapter.");
+    }
   };
 
   // --- PRACTICE CATEGORY ACTIONS ---
   const handleAddPracticeCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCategoryName.trim() || !activeTermSubject) return;
-    const res = await fetch("/api/practice-categories", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        termSubjectId: activeTermSubject.id,
-        sectionKey: "main",
-        name: newCategoryName.trim(),
-      }),
-    });
-    if (res.ok) {
+    setActionError("");
+    try {
+      const res = await fetch("/api/practice-categories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          termSubjectId: activeTermSubject.id,
+          sectionKey: "main",
+          name: newCategoryName.trim(),
+        }),
+      });
+      if (!res.ok) {
+        setActionError(
+          await readApiError(res, "Failed to add practice column.")
+        );
+        return;
+      }
       setNewCategoryName("");
       await loadWorkspace();
+    } catch {
+      setActionError("Network error while adding practice column.");
     }
   };
 
   const handleRenameCategory = async (id: string, name: string) => {
     if (!name.trim()) return;
-    await fetch(`/api/practice-categories/${id}`, {
+    setActionError("");
+    const res = await fetch(`/api/practice-categories/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name.trim() }),
     });
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to rename column."));
+    }
     await loadWorkspace();
   };
 
   const handleDeleteCategory = async (id: string) => {
-    await fetch(`/api/practice-categories/${id}`, { method: "DELETE" });
+    setActionError("");
+    const res = await fetch(`/api/practice-categories/${id}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to delete column."));
+    }
     await loadWorkspace();
   };
 
   const handleSaveTerm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTerm) return;
-    await fetch(`/api/terms/${editingTerm.id}`, {
+    setActionError("");
+    const res = await fetch(`/api/terms/${editingTerm.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -423,6 +642,10 @@ export function TermsWorkspaceView() {
         targetEndDate: editingTerm.targetEndDate || null,
       }),
     });
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to save term."));
+      return;
+    }
     setEditingTerm(null);
     await loadWorkspace();
   };
@@ -430,7 +653,8 @@ export function TermsWorkspaceView() {
   const handleSaveChapterModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingChapter) return;
-    await fetch(`/api/chapters/${editingChapter.id}`, {
+    setActionError("");
+    const res = await fetch(`/api/chapters/${editingChapter.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -445,6 +669,10 @@ export function TermsWorkspaceView() {
         targetDate: editingChapter.targetDate || null,
       }),
     });
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to save chapter."));
+      return;
+    }
     setEditingChapter(null);
     await loadWorkspace();
   };
@@ -454,6 +682,7 @@ export function TermsWorkspaceView() {
     if (!activeTerm || !taskTitle.trim()) return;
     const subjectId = effectiveTaskSubjectId;
     if (!subjectId) return;
+    setActionError("");
 
     const res = await fetch("/api/tasks", {
       method: "POST",
@@ -469,30 +698,121 @@ export function TermsWorkspaceView() {
         dueDate: taskDueDate || null,
       }),
     });
-    if (res.ok) {
-      setTaskTitle("");
-      setTaskDescription("");
-      setTaskChapterId("");
-      setTaskPracticeCatId("");
-      setTaskDueDate("");
-      setShowTermTaskForm(false);
-      await loadWorkspace();
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to save task."));
+      return;
     }
-  };
-
-  const handleToggleTask = async (task: TaskRecord) => {
-    const nextStatus: TaskStatus =
-      task.status === "completed" ? "not_started" : "completed";
-    await fetch(`/api/tasks/${task.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: nextStatus }),
-    });
+    setTaskTitle("");
+    setTaskDescription("");
+    setTaskChapterId("");
+    setTaskPracticeCatId("");
+    setTaskDueDate("");
+    setShowTermTaskForm(false);
     await loadWorkspace();
   };
 
+  const handleCreateModalChapterTask = async (
+    e: React.FormEvent,
+    keepOpen: boolean
+  ) => {
+    e.preventDefault();
+    if (!modalChapter || !modalChapterTermSubject || !modalTaskTitle.trim()) {
+      return;
+    }
+    setActionError("");
+    setBusyKey("modal-add-task");
+    try {
+      const res = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          termId: modalChapterTermSubject.termId,
+          subjectId: modalChapterTermSubject.subjectId,
+          chapterId: modalChapter.id,
+          practiceCategoryId: modalTaskCategoryId || null,
+          title: modalTaskTitle.trim(),
+          description: modalTaskDesc.trim(),
+          priority: modalTaskPriority,
+          dueDate: modalTaskDueDate || null,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to add chapter task."));
+        return;
+      }
+      setModalTaskTitle("");
+      setModalTaskDesc("");
+      setModalTaskDueDate("");
+      if (!keepOpen) {
+        setTaskModalChapterId(null);
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while adding chapter task.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // Optimistic + serialized task toggle so ticking multiple tasks rapidly always saves every click
+  const handleToggleTask = (task: TaskRecord) => {
+    setActionError("");
+    const nextStatus: TaskStatus =
+      task.status === "completed" ? "not_started" : "completed";
+
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        tasks: prev.tasks.map((t) =>
+          t.id === task.id
+            ? {
+                ...t,
+                status: nextStatus,
+                completedAt:
+                  nextStatus === "completed" ? new Date().toISOString() : null,
+              }
+            : t
+        ),
+      };
+    });
+
+    mutationChainRef.current = mutationChainRef.current.then(async () => {
+      try {
+        const res = await fetch(`/api/tasks/${task.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: nextStatus }),
+        });
+        if (!res.ok) {
+          setActionError(
+            await readApiError(res, "Failed to update task status.")
+          );
+          await loadWorkspace();
+          return;
+        }
+        // If this was a 3-4-7 revision task #1 or #2 being completed, reload to show newly scheduled #2 or #3
+        if (
+          nextStatus === "completed" &&
+          task.revisionChapterId &&
+          (task.revisionStage === 1 || task.revisionStage === 2)
+        ) {
+          await loadWorkspace();
+        }
+      } catch {
+        setActionError("Network error while updating task status.");
+        await loadWorkspace();
+      }
+    });
+  };
+
   const handleDeleteTask = async (id: string) => {
-    await fetch(`/api/tasks/${id}`, { method: "DELETE" });
+    setActionError("");
+    const res = await fetch(`/api/tasks/${id}`, { method: "DELETE" });
+    if (!res.ok) {
+      setActionError(await readApiError(res, "Failed to delete task."));
+      return;
+    }
     await loadWorkspace();
   };
 
@@ -502,6 +822,15 @@ export function TermsWorkspaceView() {
       ? chapterById.get(ch.parentChapterId)
       : null;
     return [unit?.name, parent?.name, ch.name].filter(Boolean).join(" › ");
+  };
+
+  const openChapterTasksModal = (chapterId: string, categoryId = "") => {
+    setTaskModalChapterId(chapterId);
+    setModalTaskCategoryId(categoryId);
+    setModalTaskTitle("");
+    setModalTaskDesc("");
+    setModalTaskDueDate("");
+    setModalTaskPriority("medium");
   };
 
   const renderChapterRow = (
@@ -548,11 +877,15 @@ export function TermsWorkspaceView() {
                   )}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
-                  <span>
+                  <button
+                    type="button"
+                    onClick={() => openChapterTasksModal(chapter.id)}
+                    className="underline decoration-dotted hover:text-blue-500"
+                  >
                     {chTasks.length > 0
                       ? `${chTasks.filter((t) => t.status === "completed").length}/${chTasks.length} tasks`
-                      : "No tasks yet"}
-                  </span>
+                      : "Manage tasks (0)"}
+                  </button>
                   {chapter.targetDate && <span>· Target {chapter.targetDate}</span>}
                   {revTasks.length > 0 && (
                     <span className="inline-flex items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
@@ -563,9 +896,10 @@ export function TermsWorkspaceView() {
                     </span>
                   )}
                 </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={busyKey === `347-${chapter.id}`}
                     onClick={() => void handleToggleChapter347Complete(chapter)}
                     className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition-colors ${
                       chapter.learningStatus === "completed"
@@ -579,6 +913,14 @@ export function TermsWorkspaceView() {
                         ? "Completed (3-4-7 Active)"
                         : "Complete & Start 3-4-7"}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openChapterTasksModal(chapter.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    <ListChecks className="h-3 w-3" />
+                    <span>Tasks ({chTasks.length})</span>
                   </button>
                   {!isSubchapter && (
                     <button
@@ -612,19 +954,14 @@ export function TermsWorkspaceView() {
                     type="checkbox"
                     checked={checked}
                     onChange={() =>
-                      void handleToggleChapterCategory(chapter, cat.id)
+                      handleToggleChapterCategory(chapter, cat.id)
                     }
                     aria-label={`${chapter.name} - ${cat.name}`}
                     className="h-5 w-5 accent-emerald-500 cursor-pointer"
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      if (activeSubject) setTaskSubjectId(activeSubject.id);
-                      setTaskChapterId(chapter.id);
-                      setTaskPracticeCatId(cat.id);
-                      setShowTermTaskForm(true);
-                    }}
+                    onClick={() => openChapterTasksModal(chapter.id, cat.id)}
                     className="text-[10px] text-[var(--text-muted)] hover:text-blue-500"
                   >
                     {catTasks.length > 0
@@ -706,9 +1043,12 @@ export function TermsWorkspaceView() {
                 />
                 <button
                   type="submit"
-                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                  disabled={busyKey === `add-sub-${chapter.id}`}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
                 >
-                  Add Subchapter
+                  {busyKey === `add-sub-${chapter.id}`
+                    ? "Adding..."
+                    : "Add Subchapter"}
                 </button>
                 <button
                   type="button"
@@ -733,7 +1073,7 @@ export function TermsWorkspaceView() {
       <table className="w-full text-left border-collapse text-xs">
         <thead>
           <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
-            <th className="py-2.5 pr-3 font-semibold min-w-[230px]">
+            <th className="py-2.5 pr-3 font-semibold min-w-[240px]">
               Chapter / Subchapter
             </th>
             {sectionCategories.map((cat) => (
@@ -829,6 +1169,23 @@ export function TermsWorkspaceView() {
             Retry
           </button>
         </Card>
+      )}
+
+      {actionError && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError("")}
+            aria-label="Dismiss error"
+            className="rounded p-0.5 hover:bg-rose-500/15"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
 
       {loading && !workspace && !error && (
@@ -1252,7 +1609,7 @@ export function TermsWorkspaceView() {
                       <div className="flex items-start gap-2.5">
                         <button
                           type="button"
-                          onClick={() => void handleToggleTask(task)}
+                          onClick={() => handleToggleTask(task)}
                           aria-label={`Toggle ${task.title}`}
                           className="mt-0.5 text-[var(--text-secondary)] hover:text-emerald-500"
                         >
@@ -1316,11 +1673,16 @@ export function TermsWorkspaceView() {
                         <select
                           value={task.status}
                           onChange={async (e) => {
-                            await fetch(`/api/tasks/${task.id}`, {
+                            const res = await fetch(`/api/tasks/${task.id}`, {
                               method: "PATCH",
                               headers: { "Content-Type": "application/json" },
                               body: JSON.stringify({ status: e.target.value }),
                             });
+                            if (!res.ok) {
+                              setActionError(
+                                await readApiError(res, "Failed to update task.")
+                              );
+                            }
                             await loadWorkspace();
                           }}
                           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
@@ -1356,7 +1718,7 @@ export function TermsWorkspaceView() {
                   </h2>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                  Create a Unit first, then add Chapters and Subchapters under it, reorder freely, and track 3-4-7 revisions.
+                  Step 1: Add a Unit. Step 2: Add Chapters under that Unit. Step 3: Optionally add Subchapters and reorder any level.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1409,15 +1771,16 @@ export function TermsWorkspaceView() {
                   type="text"
                   value={newUnitName}
                   onChange={(e) => setNewUnitName(e.target.value)}
-                  placeholder={`New unit name (e.g. Unit 01 — Mechanics)...`}
+                  placeholder="Step 1: Enter Unit name (e.g. Unit 01 — Mechanics)..."
                   className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs outline-none focus:border-blue-500"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                  disabled={busyKey === "add-unit"}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
-                  <span>Add Unit</span>
+                  <span>{busyKey === "add-unit" ? "Adding..." : "Add Unit"}</span>
                 </button>
               </form>
 
@@ -1591,10 +1954,15 @@ export function TermsWorkspaceView() {
                         />
                         <button
                           type="submit"
-                          className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                          disabled={busyKey === `add-ch-${unit.id}`}
+                          className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          <span>Add Chapter</span>
+                          <span>
+                            {busyKey === `add-ch-${unit.id}`
+                              ? "Adding..."
+                              : "Add Chapter"}
+                          </span>
                         </button>
                       </form>
 
@@ -1623,6 +1991,182 @@ export function TermsWorkspaceView() {
               </div>
             )}
           </Card>
+        </div>
+      )}
+
+      {/* Chapter Tasks Modal (Tick multiple tasks or add multiple tasks right in place) */}
+      {modalChapter && (
+        <div
+          onClick={() => setTaskModalChapterId(null)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4 shadow-2xl max-h-[88vh] overflow-y-auto"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  Tasks — {modalChapter.name}
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Tick completed tasks or add new tasks under this{" "}
+                  {modalChapter.parentChapterId ? "subchapter" : "chapter"}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTaskModalChapterId(null)}
+                className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {modalChapterTasks.length > 0 && (
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {modalChapterTasks.map((t) => {
+                  const cat = t.practiceCategoryId
+                    ? categoryById.get(t.practiceCategoryId)
+                    : null;
+                  const overdue = isTaskOverdue(t, todayDate);
+                  return (
+                    <div
+                      key={t.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTask(t)}
+                        className="flex items-center gap-2 text-left min-w-0 flex-1"
+                      >
+                        {t.status === "completed" ? (
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                        ) : (
+                          <Circle className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                        )}
+                        <div className="min-w-0">
+                          <div
+                            className={`font-medium truncate ${
+                              t.status === "completed"
+                                ? "line-through text-[var(--text-muted)]"
+                                : ""
+                            }`}
+                          >
+                            {t.title}
+                          </div>
+                          <div className="text-[10px] text-[var(--text-muted)] flex flex-wrap gap-1.5">
+                            {cat && <span>{cat.name}</span>}
+                            {t.revisionStage && (
+                              <span className="text-violet-600 dark:text-violet-300 font-semibold">
+                                3-4-7 Rev #{t.revisionStage}
+                              </span>
+                            )}
+                            {t.dueDate && (
+                              <span
+                                className={
+                                  overdue ? "text-rose-500 font-medium" : ""
+                                }
+                              >
+                                Due {t.dueDate}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteTask(t.id)}
+                        aria-label="Delete chapter task"
+                        className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleCreateModalChapterTask(e, false)}
+              className="space-y-3 border-t border-[var(--border-subtle)] pt-3 text-xs"
+            >
+              <div className="font-semibold">Add Task to {modalChapter.name}</div>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={modalTaskTitle}
+                onChange={(e) => setModalTaskTitle(e.target.value)}
+                placeholder="Task title (e.g. Solve 2019–2023 Past Paper Qs)..."
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={modalTaskCategoryId}
+                  onChange={(e) => setModalTaskCategoryId(e.target.value)}
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2"
+                >
+                  <option value="">General Chapter Task</option>
+                  {modalChapterCategories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={modalTaskPriority}
+                  onChange={(e) =>
+                    setModalTaskPriority(e.target.value as TaskPriority)
+                  }
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2"
+                >
+                  <option value="low">Low Priority</option>
+                  <option value="medium">Medium Priority</option>
+                  <option value="high">High Priority</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+                <input
+                  type="date"
+                  value={modalTaskDueDate}
+                  onChange={(e) => setModalTaskDueDate(e.target.value)}
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2"
+                />
+              </div>
+              <input
+                type="text"
+                value={modalTaskDesc}
+                onChange={(e) => setModalTaskDesc(e.target.value)}
+                placeholder="Optional description or page range..."
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
+              />
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTaskModalChapterId(null)}
+                  className="rounded-xl border border-[var(--border-subtle)] px-3.5 py-2"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={busyKey === "modal-add-task" || !modalTaskTitle.trim()}
+                  onClick={(e) => void handleCreateModalChapterTask(e, true)}
+                  className="rounded-xl border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 disabled:opacity-50"
+                >
+                  Save &amp; Add Another
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyKey === "modal-add-task"}
+                  className="rounded-xl bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  Save Task
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -1805,7 +2349,7 @@ export function TermsWorkspaceView() {
         </div>
       )}
 
-      {/* Edit Chapter / Subchapter Modal (with 3-4-7 Completion Date & Unit Assignment) */}
+      {/* Edit Chapter / Subchapter Modal */}
       {editingChapter && (
         <div
           onClick={() => setEditingChapter(null)}

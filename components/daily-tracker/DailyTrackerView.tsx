@@ -67,7 +67,6 @@ export function DailyTrackerView() {
   const [eveningSleepDraft, setEveningSleepDraft] = useState("0");
   const [nightSleepDraft, setNightSleepDraft] = useState("0");
   const [sleepingTimeDraft, setSleepingTimeDraft] = useState("");
-  const [notesDraft, setNotesDraft] = useState("");
 
   const syncDraftsFromBundle = useCallback(
     (bundle: DailyRecordBundle, subjectsList: SubjectRecord[]) => {
@@ -95,7 +94,6 @@ export function DailyTrackerView() {
       setEveningSleepDraft(String(bundle.sleep.eveningSleepMinutes ?? 0));
       setNightSleepDraft(String(bundle.sleep.nightSleepMinutes ?? 0));
       setSleepingTimeDraft(bundle.sleep.sleepingTime ?? "");
-      setNotesDraft(bundle.notes ?? "");
     },
     []
   );
@@ -192,25 +190,24 @@ export function DailyTrackerView() {
       const res = await fetch("/api/daily-tracker", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "batch",
-          date: selectedDate,
-          activities,
-          manualStudy,
-          sleep: {
-            eveningSleepMinutes: Math.max(
-              0,
-              Math.round(Number(eveningSleepDraft) || 0)
-            ),
-            nightSleepMinutes: Math.max(
-              0,
-              Math.round(Number(nightSleepDraft) || 0)
-            ),
-            sleepingTime: sleepingTimeDraft,
-          },
-          notes: notesDraft,
-        }),
-      });
+            body: JSON.stringify({
+              type: "batch",
+              date: selectedDate,
+              activities,
+              manualStudy,
+              sleep: {
+                eveningSleepMinutes: Math.max(
+                  0,
+                  Math.round(Number(eveningSleepDraft) || 0)
+                ),
+                nightSleepMinutes: Math.max(
+                  0,
+                  Math.round(Number(nightSleepDraft) || 0)
+                ),
+                sleepingTime: sleepingTimeDraft,
+              },
+            }),
+        });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || "Failed to save daily record.");
@@ -690,13 +687,6 @@ export function DailyTrackerView() {
             </div>
 
             <div className="mt-4 flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={notesDraft}
-                onChange={(e) => setNotesDraft(e.target.value)}
-                placeholder="Daily reflection / remarks for this date..."
-                className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-sm outline-none focus:border-blue-500"
-              />
               <button
                 type="button"
                 onClick={handleSaveAllDaily}
