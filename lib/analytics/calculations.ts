@@ -140,7 +140,37 @@ export function calculateChapterProgress(
 }
 
 /**
+ * Calculates effective chapter progress:
+ * - If a parent chapter has subchapters, its progress is averaged from its subchapters
+ *   (because practice checkboxes are tracked on the subchapters).
+ * - Otherwise, progress comes from its checked practice categories and linked tasks.
+ */
+export function calculateChapterOrParentProgress(
+  chapter: ChapterRecord,
+  allChaptersInScope: ChapterRecord[],
+  categories: PracticeCategoryRecord[],
+  allTasks: TaskRecord[]
+): number {
+  const subchapters = allChaptersInScope.filter(
+    (c) => c.parentChapterId === chapter.id
+  );
+  if (subchapters.length > 0) {
+    const subSum = subchapters.reduce((acc, sub) => {
+      const subCats = categories.filter((c) => c.sectionKey === sub.sectionKey);
+      const subTasks = allTasks.filter((t) => t.chapterId === sub.id);
+      return acc + calculateChapterProgress(sub, subCats, subTasks);
+    }, 0);
+    return Math.round(subSum / subchapters.length);
+  }
+  const chCats = categories.filter((c) => c.sectionKey === chapter.sectionKey);
+  const chTasks = allTasks.filter((t) => t.chapterId === chapter.id);
+  return calculateChapterProgress(chapter, chCats, chTasks);
+}
+
+/**
  * Calculates progress for a single TermSubject (or section) from its chapters.
+ * When a parent chapter has subchapters, scores only leaf chapters (subchapters and
+ * childless chapters) so parent rows without practice checkboxes do not pull progress down.
  * Returns 0 when there are no chapters.
  */
 export function calculateChaptersGroupProgress(
@@ -149,12 +179,19 @@ export function calculateChaptersGroupProgress(
   tasks: TaskRecord[]
 ): number {
   if (chapters.length === 0) return 0;
-  const sum = chapters.reduce((acc, ch) => {
+  const parentsWithSubs = new Set(
+    chapters
+      .map((c) => c.parentChapterId)
+      .filter((id): id is string => Boolean(id))
+  );
+  const scoredChapters = chapters.filter((c) => !parentsWithSubs.has(c.id));
+  if (scoredChapters.length === 0) return 0;
+  const sum = scoredChapters.reduce((acc, ch) => {
     const chCats = categories.filter((c) => c.sectionKey === ch.sectionKey);
     const chTasks = tasks.filter((t) => t.chapterId === ch.id);
     return acc + calculateChapterProgress(ch, chCats, chTasks);
   }, 0);
-  return Math.round(sum / chapters.length);
+  return Math.round(sum / scoredChapters.length);
 }
 
 /**

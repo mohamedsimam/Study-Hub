@@ -116,6 +116,10 @@ export interface StudyHubRepository {
     id: string,
     patch: { name?: string; sortOrder?: number }
   ): Promise<PracticeCategoryRecord>;
+  reorderPracticeCategories(
+    profileId: string,
+    orderedIds: string[]
+  ): Promise<void>;
   deletePracticeCategory(profileId: string, id: string): Promise<void>;
 
   // Chapter Units (TermSubject -> Unit -> Chapter -> Subchapter)

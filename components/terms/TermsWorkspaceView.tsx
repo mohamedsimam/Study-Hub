@@ -12,10 +12,13 @@ import {
   CornerDownRight,
   Edit3,
   FolderPlus,
+  History,
   Layers,
   ListChecks,
   Plus,
   Repeat,
+  RotateCcw,
+  Save,
   Settings2,
   Trash2,
   X,
@@ -33,6 +36,7 @@ import {
 import { UnitPaperTables } from "@/components/terms/UnitPaperTables";
 import {
   buildTermSummaries,
+  calculateChapterOrParentProgress,
   calculateChapterProgress,
   calculateChaptersGroupProgress,
   isTaskOverdue,
@@ -50,6 +54,7 @@ import type {
   ChapterLearningStatus,
   ChapterRecord,
   ChapterUnitRecord,
+  PracticeCategoryRecord,
   TaskPriority,
   TaskRecord,
   TaskStatus,
@@ -88,6 +93,9 @@ export function TermsWorkspaceView() {
   );
   const [subchapterDraft, setSubchapterDraft] = useState("");
   const [newCategoryName, setNewCategoryName] = useState("");
+  const [categoryNameDrafts, setCategoryNameDrafts] = useState<
+    Record<string, string>
+  >({});
   const [showColumnManager, setShowColumnManager] = useState(false);
 
   const [editingTerm, setEditingTerm] = useState<TermRecord | null>(null);
@@ -108,8 +116,12 @@ export function TermsWorkspaceView() {
   const [modalTaskDueDate, setModalTaskDueDate] = useState("");
   const [modalTaskDesc, setModalTaskDesc] = useState("");
 
-  // Inside-Term Task Adding state
+  // Inside-Term Task Adding & Task History state
   const [showTermTaskForm, setShowTermTaskForm] = useState(false);
+  const [termTaskTab, setTermTaskTab] = useState<"active" | "history">(
+    "active"
+  );
+  const [revisionNotice, setRevisionNotice] = useState("");
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDescription, setTaskDescription] = useState("");
   const [taskSubjectId, setTaskSubjectId] = useState("");
@@ -228,6 +240,14 @@ export function TermsWorkspaceView() {
       t.termId === openedTermId &&
       (termTaskSubjectFilter === "all" || t.subjectId === termTaskSubjectFilter)
   );
+  const activeTermTasks = termTasks.filter((t) => t.status !== "completed");
+  const completedTermTasks = [
+    ...termTasks.filter((t) => t.status === "completed"),
+  ].sort((a, b) =>
+    (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt)
+  );
+  const visibleTermTasks =
+    termTaskTab === "history" ? completedTermTasks : activeTermTasks;
 
   const subjectById = new Map((workspace?.subjects ?? []).map((s) => [s.id, s]));
   const chapterById = new Map((workspace?.chapters ?? []).map((c) => [c.id, c]));
@@ -531,6 +551,13 @@ export function TermsWorkspaceView() {
         );
         return;
       }
+      if (nextStatus === "completed") {
+        setRevisionNotice(
+          `Completed "${chapter.name}" and scheduled 3-4-7 Revision #1 (Day +3) in Active Tasks.`
+        );
+      } else {
+        setRevisionNotice("");
+      }
       await loadWorkspace();
     } catch {
       setActionError("Network error while updating chapter status.");
@@ -597,6 +624,7 @@ export function TermsWorkspaceView() {
     e.preventDefault();
     if (!newCategoryName.trim() || !activeTermSubject) return;
     setActionError("");
+    setBusyKey("add-category");
     try {
       const res = await fetch("/api/practice-categories", {
         method: "POST",
@@ -617,32 +645,107 @@ export function TermsWorkspaceView() {
       await loadWorkspace();
     } catch {
       setActionError("Network error while adding practice column.");
+    } finally {
+      setBusyKey(null);
     }
   };
 
-  const handleRenameCategory = async (id: string, name: string) => {
-    if (!name.trim()) return;
-    setActionError("");
-    const res = await fetch(`/api/practice-categories/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name.trim() }),
-    });
-    if (!res.ok) {
-      setActionError(await readApiError(res, "Failed to rename column."));
+  const handleRenameCategory = async (id: string, rawName: string) => {
+    const trimmed = rawName.trim();
+    if (!trimmed) {
+      setActionError("Practice column name cannot be empty.");
+      return;
     }
-    await loadWorkspace();
+    const current = sectionCategories.find((c) => c.id === id);
+    if (current && current.name === trimmed) return;
+
+    setActionError("");
+    setBusyKey(`cat-save-${id}`);
+    try {
+      const res = await fetch(`/api/practice-categories/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to rename column."));
+        return;
+      }
+      setCategoryNameDrafts((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while renaming practice column.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleMoveCategory = async (
+    cats: PracticeCategoryRecord[],
+    index: number,
+    direction: -1 | 1
+  ) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= cats.length) return;
+    setActionError("");
+    const ids = cats.map((c) => c.id);
+    const [item] = ids.splice(index, 1);
+    ids.splice(targetIdx, 0, item);
+
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const orderMap = new Map(ids.map((id, i) => [id, i + 1]));
+      return {
+        ...prev,
+        practiceCategories: prev.practiceCategories.map((c) =>
+          orderMap.has(c.id) ? { ...c, sortOrder: orderMap.get(c.id)! } : c
+        ),
+      };
+    });
+
+    try {
+      const res = await fetch("/api/practice-categories", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderedIds: ids }),
+      });
+      if (!res.ok) {
+        setActionError(
+          await readApiError(res, "Failed to reorder practice columns.")
+        );
+      }
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while reordering practice columns.");
+    }
   };
 
   const handleDeleteCategory = async (id: string) => {
     setActionError("");
-    const res = await fetch(`/api/practice-categories/${id}`, {
-      method: "DELETE",
-    });
-    if (!res.ok) {
-      setActionError(await readApiError(res, "Failed to delete column."));
+    setBusyKey(`cat-del-${id}`);
+    try {
+      const res = await fetch(`/api/practice-categories/${id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        setActionError(await readApiError(res, "Failed to delete column."));
+        return;
+      }
+      setCategoryNameDrafts((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      await loadWorkspace();
+    } catch {
+      setActionError("Network error while deleting practice column.");
+    } finally {
+      setBusyKey(null);
     }
-    await loadWorkspace();
   };
 
   const handleSaveTerm = async (e: React.FormEvent) => {
@@ -791,11 +894,12 @@ export function TermsWorkspaceView() {
     }
   };
 
-  // Optimistic + serialized task toggle so ticking multiple tasks rapidly always saves every click
-  const handleToggleTask = (task: TaskRecord) => {
+  // Optimistic + serialized task update so rapid completion/restores move to Task History & trigger 3-4-7 reliably
+  const handleSetTaskStatus = (task: TaskRecord, nextStatus: TaskStatus) => {
     setActionError("");
-    const nextStatus: TaskStatus =
-      task.status === "completed" ? "not_started" : "completed";
+    setRevisionNotice("");
+    const completedAt =
+      nextStatus === "completed" ? new Date().toISOString() : null;
 
     setWorkspace((prev) => {
       if (!prev) return prev;
@@ -806,8 +910,7 @@ export function TermsWorkspaceView() {
             ? {
                 ...t,
                 status: nextStatus,
-                completedAt:
-                  nextStatus === "completed" ? new Date().toISOString() : null,
+                completedAt,
               }
             : t
         ),
@@ -828,19 +931,33 @@ export function TermsWorkspaceView() {
           await loadWorkspace();
           return;
         }
-        // If this was a 3-4-7 revision task #1 or #2 being completed, reload to show newly scheduled #2 or #3
-        if (
-          nextStatus === "completed" &&
-          task.revisionChapterId &&
-          (task.revisionStage === 1 || task.revisionStage === 2)
-        ) {
-          await loadWorkspace();
+        if (nextStatus === "completed" && task.revisionChapterId) {
+          if (task.revisionStage === 1) {
+            setRevisionNotice(
+              `Completed "${task.title}" (moved to Task History) and scheduled 3-4-7 Revision #2 (Day +4) in Active Tasks.`
+            );
+          } else if (task.revisionStage === 2) {
+            setRevisionNotice(
+              `Completed "${task.title}" (moved to Task History) and scheduled 3-4-7 Revision #3 (Day +7) in Active Tasks.`
+            );
+          } else if (task.revisionStage === 3) {
+            setRevisionNotice(
+              `Completed "${task.title}" (moved to Task History) — full 3-4-7 revision cycle closed!`
+            );
+          }
         }
+        await loadWorkspace();
       } catch {
         setActionError("Network error while updating task status.");
         await loadWorkspace();
       }
     });
+  };
+
+  const handleToggleTask = (task: TaskRecord) => {
+    const nextStatus: TaskStatus =
+      task.status === "completed" ? "not_started" : "completed";
+    handleSetTaskStatus(task, nextStatus);
   };
 
   const handleDeleteTask = async (id: string) => {
@@ -874,7 +991,8 @@ export function TermsWorkspaceView() {
     chapter: ChapterRecord,
     siblings: ChapterRecord[],
     idx: number,
-    isSubchapter: boolean
+    isSubchapter: boolean,
+    hasSubchapters = false
   ) => {
     const chTasks = (workspace?.tasks ?? []).filter(
       (t) => t.chapterId === chapter.id
@@ -883,11 +1001,14 @@ export function TermsWorkspaceView() {
       .filter((t) => t.revisionChapterId === chapter.id && t.revisionStage)
       .sort((a, b) => (a.revisionStage ?? 0) - (b.revisionStage ?? 0));
     const nextRev = revTasks.find((t) => t.status !== "completed");
-    const chProgress = calculateChapterProgress(
-      chapter,
-      sectionCategories,
-      chTasks
-    );
+    const chProgress = hasSubchapters
+      ? calculateChapterOrParentProgress(
+          chapter,
+          sectionAllChapters,
+          sectionCategories,
+          workspace?.tasks ?? []
+        )
+      : calculateChapterProgress(chapter, sectionCategories, chTasks);
 
     return (
       <React.Fragment key={chapter.id}>
@@ -980,6 +1101,17 @@ export function TermsWorkspaceView() {
           </td>
 
           {sectionCategories.map((cat) => {
+            if (hasSubchapters) {
+              return (
+                <td
+                  key={cat.id}
+                  className="py-3 px-2.5 text-center text-[11px] text-[var(--text-muted)]"
+                  title="Practice progress is tracked on the subchapters below"
+                >
+                  —
+                </td>
+              );
+            }
             const checked = chapter.categoryCompletions?.[cat.id] === true;
             const catTasks = chTasks.filter(
               (t) => t.practiceCategoryId === cat.id
@@ -1136,9 +1268,15 @@ export function TermsWorkspaceView() {
               .sort((a, b) => a.sortOrder - b.sortOrder);
             return (
               <React.Fragment key={chapter.id}>
-                {renderChapterRow(chapter, parentChapters, idx, false)}
+                {renderChapterRow(
+                  chapter,
+                  parentChapters,
+                  idx,
+                  false,
+                  subchapters.length > 0
+                )}
                 {subchapters.map((sub, sIdx) =>
-                  renderChapterRow(sub, subchapters, sIdx, true)
+                  renderChapterRow(sub, subchapters, sIdx, true, false)
                 )}
               </React.Fragment>
             );
@@ -1219,6 +1357,23 @@ export function TermsWorkspaceView() {
             onClick={() => setActionError("")}
             aria-label="Dismiss error"
             className="rounded p-0.5 hover:bg-rose-500/15"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {revisionNotice && (
+        <div className="rounded-xl border border-violet-500/40 bg-violet-500/10 p-3.5 text-xs text-violet-700 dark:text-violet-300 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <Repeat className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{revisionNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRevisionNotice("")}
+            aria-label="Dismiss notice"
+            className="rounded p-0.5 hover:bg-violet-500/15"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -1471,12 +1626,37 @@ export function TermsWorkspaceView() {
                     Tasks inside {activeTerm.name}
                   </h2>
                   <p className="text-xs text-[var(--text-secondary)]">
-                    Includes regular tasks and automatic 3-4-7 spaced repetition revision tasks.
+                    Active tasks & 3-4-7 revisions move automatically to Task History when completed (Rev #1 → +4d Rev #2 → +7d Rev #3).
                   </p>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setTermTaskTab("active")}
+                    className={`rounded-lg px-3 py-1 font-medium transition-colors ${
+                      termTaskTab === "active"
+                        ? "bg-blue-600 text-white"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    Active ({activeTermTasks.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTermTaskTab("history")}
+                    className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 font-medium transition-colors ${
+                      termTaskTab === "history"
+                        ? "bg-emerald-600 text-white"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <History className="h-3 w-3" />
+                    <span>Task History ({completedTermTasks.length})</span>
+                  </button>
+                </div>
                 <select
                   value={termTaskSubjectFilter}
                   onChange={(e) => setTermTaskSubjectFilter(e.target.value)}
@@ -1493,6 +1673,7 @@ export function TermsWorkspaceView() {
                   type="button"
                   onClick={() => {
                     if (activeSubject?.id) setTaskSubjectId(activeSubject.id);
+                    setTermTaskTab("active");
                     setShowTermTaskForm((v) => !v);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
@@ -1668,14 +1849,24 @@ export function TermsWorkspaceView() {
               </form>
             )}
 
-            {termTasks.length === 0 ? (
+            {visibleTermTasks.length === 0 ? (
               <EmptyState
-                title={`No tasks in ${activeTerm.name} yet`}
-                description="Click 'Add Task' above, '+ task' inside any chapter column, or complete a chapter to schedule 3-4-7 revisions."
+                title={
+                  termTaskTab === "history"
+                    ? `No completed tasks in ${activeTerm.name} Task History yet`
+                    : `No active tasks in ${activeTerm.name}`
+                }
+                description={
+                  termTaskTab === "history"
+                    ? "Completed tasks and finished 3-4-7 revisions move here automatically."
+                    : completedTermTasks.length > 0
+                      ? `All current tasks are completed — view ${completedTermTasks.length} item(s) in Task History, or add a new task.`
+                      : "Click 'Add Task' above, '+ task' inside any chapter column, or complete a chapter to schedule 3-4-7 revisions."
+                }
               />
             ) : (
               <div className="space-y-2">
-                {termTasks.map((task) => {
+                {visibleTermTasks.map((task) => {
                   const subj = subjectById.get(task.subjectId);
                   const chap = task.chapterId
                     ? chapterById.get(task.chapterId)
@@ -1698,7 +1889,11 @@ export function TermsWorkspaceView() {
                         <button
                           type="button"
                           onClick={() => handleToggleTask(task)}
-                          aria-label={`Toggle ${task.title}`}
+                          aria-label={
+                            task.status === "completed"
+                              ? `Restore ${task.title}`
+                              : `Complete ${task.title}`
+                          }
                           className="mt-0.5 text-[var(--text-secondary)] hover:text-emerald-500"
                         >
                           {task.status === "completed" ? (
@@ -1725,6 +1920,10 @@ export function TermsWorkspaceView() {
                               <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
                                 <Repeat className="h-3 w-3" />
                                 3-4-7 Rev #{task.revisionStage}
+                                {task.status === "completed" &&
+                                task.revisionStage === 3
+                                  ? " · Cycle Closed"
+                                  : ""}
                               </span>
                             )}
                             <TaskStatusBadge
@@ -1753,32 +1952,46 @@ export function TermsWorkspaceView() {
                                 Due {task.dueDate}
                               </span>
                             )}
+                            {task.status === "completed" && task.completedAt && (
+                              <span className="text-emerald-600 dark:text-emerald-400">
+                                Completed{" "}
+                                {toColomboDateString(
+                                  new Date(task.completedAt)
+                                )}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 self-end sm:self-center">
-                        <select
-                          value={task.status}
-                          onChange={async (e) => {
-                            const res = await fetch(`/api/tasks/${task.id}`, {
-                              method: "PATCH",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ status: e.target.value }),
-                            });
-                            if (!res.ok) {
-                              setActionError(
-                                await readApiError(res, "Failed to update task.")
-                              );
+                        {task.status === "completed" ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetTaskStatus(task, "not_started")
                             }
-                            await loadWorkspace();
-                          }}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-                        >
-                          <option value="not_started">Not Started</option>
-                          <option value="in_progress">In Progress</option>
-                          <option value="completed">Completed</option>
-                        </select>
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Restore</span>
+                          </button>
+                        ) : (
+                          <select
+                            value={task.status}
+                            onChange={(e) =>
+                              handleSetTaskStatus(
+                                task,
+                                e.target.value as TaskStatus
+                              )
+                            }
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                          >
+                            <option value="not_started">Not Started</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="completed">Completed</option>
+                          </select>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleDeleteTask(task.id)}
@@ -1893,36 +2106,104 @@ export function TermsWorkspaceView() {
 
             {showColumnManager && (
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-4 space-y-3">
-                <div className="text-xs font-semibold">
-                  Practice Categories (Columns)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold">
+                    Practice Categories (Columns for {SUBJECTS[selectedSubjectSlug].name})
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Rename & click Save (or press Enter), reorder left/right, or remove columns.
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {sectionCategories.map((cat) => (
-                    <div
-                      key={cat.id}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
-                    >
-                      <input
-                        type="text"
-                        defaultValue={cat.name}
-                        onBlur={(e) => {
-                          if (e.target.value !== cat.name) {
-                            void handleRenameCategory(cat.id, e.target.value);
-                          }
-                        }}
-                        className="w-32 bg-transparent outline-none font-medium"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteCategory(cat.id)}
-                        aria-label={`Delete ${cat.name}`}
-                        className="text-rose-500 hover:text-rose-400"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                {sectionCategories.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    No practice columns yet. Add one below.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {sectionCategories.map((cat, idx) => {
+                      const draftValue =
+                        categoryNameDrafts[cat.id] ?? cat.name;
+                      const isDirty =
+                        draftValue.trim().length > 0 &&
+                        draftValue.trim() !== cat.name;
+                      return (
+                        <div
+                          key={cat.id}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleMoveCategory(sectionCategories, idx, -1)
+                            }
+                            disabled={idx === 0}
+                            aria-label={`Move ${cat.name} left`}
+                            className="rounded p-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+                          >
+                            <ArrowLeft className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleMoveCategory(sectionCategories, idx, 1)
+                            }
+                            disabled={idx === sectionCategories.length - 1}
+                            aria-label={`Move ${cat.name} right`}
+                            className="rounded p-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+                          >
+                            <ArrowRight className="h-3 w-3" />
+                          </button>
+                          <input
+                            type="text"
+                            value={draftValue}
+                            onChange={(e) =>
+                              setCategoryNameDrafts((prev) => ({
+                                ...prev,
+                                [cat.id]: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleRenameCategory(cat.id, draftValue);
+                              }
+                            }}
+                            onBlur={() => {
+                              if (isDirty) {
+                                void handleRenameCategory(cat.id, draftValue);
+                              }
+                            }}
+                            aria-label={`Column name ${cat.name}`}
+                            className="w-32 sm:w-36 bg-transparent outline-none font-medium"
+                          />
+                          {isDirty && (
+                            <button
+                              type="button"
+                              disabled={busyKey === `cat-save-${cat.id}`}
+                              onClick={() =>
+                                void handleRenameCategory(cat.id, draftValue)
+                              }
+                              aria-label={`Save ${cat.name}`}
+                              className="inline-flex items-center gap-0.5 rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              <Save className="h-2.5 w-2.5" />
+                              <span>Save</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyKey === `cat-del-${cat.id}`}
+                            onClick={() => void handleDeleteCategory(cat.id)}
+                            aria-label={`Delete ${cat.name}`}
+                            className="text-rose-500 hover:text-rose-400 disabled:opacity-50"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <form
                   onSubmit={handleAddPracticeCategory}
                   className="flex gap-2 max-w-sm"
@@ -1936,9 +2217,10 @@ export function TermsWorkspaceView() {
                   />
                   <button
                     type="submit"
-                    className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+                    disabled={busyKey === "add-category"}
+                    className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
                   >
-                    Add Column
+                    {busyKey === "add-category" ? "Adding..." : "Add Column"}
                   </button>
                 </form>
               </div>
@@ -2142,67 +2424,138 @@ export function TermsWorkspaceView() {
             </div>
 
             {modalChapterTasks.length > 0 && (
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                {modalChapterTasks.map((t) => {
-                  const cat = t.practiceCategoryId
-                    ? categoryById.get(t.practiceCategoryId)
-                    : null;
-                  const overdue = isTaskOverdue(t, todayDate);
-                  return (
-                    <div
-                      key={t.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5 text-xs"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleToggleTask(t)}
-                        className="flex items-center gap-2 text-left min-w-0 flex-1"
-                      >
-                        {t.status === "completed" ? (
-                          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
-                        ) : (
-                          <Circle className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-                        )}
-                        <div className="min-w-0">
-                          <div
-                            className={`font-medium truncate ${
-                              t.status === "completed"
-                                ? "line-through text-[var(--text-muted)]"
-                                : ""
-                            }`}
-                          >
-                            {t.title}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)] flex flex-wrap gap-1.5">
-                            {cat && <span>{cat.name}</span>}
-                            {t.revisionStage && (
-                              <span className="text-violet-600 dark:text-violet-300 font-semibold">
-                                3-4-7 Rev #{t.revisionStage}
-                              </span>
-                            )}
-                            {t.dueDate && (
-                              <span
-                                className={
-                                  overdue ? "text-rose-500 font-medium" : ""
-                                }
-                              >
-                                Due {t.dueDate}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteTask(t.id)}
-                        aria-label="Delete chapter task"
-                        className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+              <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
+                {revisionNotice && (
+                  <div className="rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-2 text-[11px] text-violet-700 dark:text-violet-300">
+                    {revisionNotice}
+                  </div>
+                )}
+                {modalChapterTasks.some((t) => t.status !== "completed") && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Active Tasks (
+                      {
+                        modalChapterTasks.filter(
+                          (t) => t.status !== "completed"
+                        ).length
+                      }
+                      )
                     </div>
-                  );
-                })}
+                    {modalChapterTasks
+                      .filter((t) => t.status !== "completed")
+                      .map((t) => {
+                        const cat = t.practiceCategoryId
+                          ? categoryById.get(t.practiceCategoryId)
+                          : null;
+                        const overdue = isTaskOverdue(t, todayDate);
+                        return (
+                          <div
+                            key={t.id}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTask(t)}
+                              className="flex items-center gap-2 text-left min-w-0 flex-1"
+                            >
+                              <Circle className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                              <div className="min-w-0">
+                                <div className="font-medium truncate">
+                                  {t.title}
+                                </div>
+                                <div className="text-[10px] text-[var(--text-muted)] flex flex-wrap gap-1.5">
+                                  {cat && <span>{cat.name}</span>}
+                                  {t.revisionStage && (
+                                    <span className="text-violet-600 dark:text-violet-300 font-semibold">
+                                      3-4-7 Rev #{t.revisionStage}
+                                    </span>
+                                  )}
+                                  {t.dueDate && (
+                                    <span
+                                      className={
+                                        overdue
+                                          ? "text-rose-500 font-medium"
+                                          : ""
+                                      }
+                                    >
+                                      Due {t.dueDate}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteTask(t.id)}
+                              aria-label="Delete chapter task"
+                              className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+                {modalChapterTasks.some((t) => t.status === "completed") && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-muted)]">
+                      Task History (
+                      {
+                        modalChapterTasks.filter(
+                          (t) => t.status === "completed"
+                        ).length
+                      }
+                      )
+                    </div>
+                    {modalChapterTasks
+                      .filter((t) => t.status === "completed")
+                      .map((t) => {
+                        const cat = t.practiceCategoryId
+                          ? categoryById.get(t.practiceCategoryId)
+                          : null;
+                        return (
+                          <div
+                            key={t.id}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTask(t)}
+                              className="flex items-center gap-2 text-left min-w-0 flex-1"
+                            >
+                              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                              <div className="min-w-0">
+                                <div className="font-medium truncate line-through text-[var(--text-muted)]">
+                                  {t.title}
+                                </div>
+                                <div className="text-[10px] text-[var(--text-muted)] flex flex-wrap gap-1.5">
+                                  {cat && <span>{cat.name}</span>}
+                                  {t.revisionStage && (
+                                    <span className="text-violet-600 dark:text-violet-300 font-semibold">
+                                      3-4-7 Rev #{t.revisionStage}
+                                      {t.revisionStage === 3
+                                        ? " · Cycle Closed"
+                                        : ""}
+                                    </span>
+                                  )}
+                                  {t.dueDate && <span>Due {t.dueDate}</span>}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteTask(t.id)}
+                              aria-label="Delete chapter task"
+                              className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
               </div>
             )}
 

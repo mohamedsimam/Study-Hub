@@ -1661,18 +1661,19 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     profileId: string,
     input: {
       termSubjectId: string;
-      sectionKey: SectionKey;
+      sectionKey?: SectionKey;
       name: string;
     }
   ): Promise<PracticeCategoryRecord> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
+    const sectionKey = input.sectionKey ?? "main";
     const { data: existing } = await db
       .from("chapter_practice_categories")
       .select("slug, sort_order")
       .eq("profile_id", profileId)
       .eq("term_subject_id", input.termSubjectId)
-      .eq("section_key", input.sectionKey);
+      .eq("section_key", sectionKey);
 
     const maxOrder = (existing ?? []).reduce(
       (m, r) => Math.max(m, r.sort_order as number),
@@ -1688,7 +1689,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .insert({
         profile_id: profileId,
         term_subject_id: input.termSubjectId,
-        section_key: input.sectionKey,
+        section_key: sectionKey,
         name: input.name.trim(),
         slug,
         sort_order: maxOrder + 1,
@@ -1735,6 +1736,25 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       slug: data.slug,
       sortOrder: data.sort_order,
     };
+  }
+
+  async reorderPracticeCategories(
+    profileId: string,
+    orderedIds: string[]
+  ): Promise<void> {
+    await ensureProfileWorkspaceSeeded(profileId);
+    const db = getSupabaseAdminClient();
+    const results = await Promise.all(
+      orderedIds.map((id, idx) =>
+        db
+          .from("chapter_practice_categories")
+          .update({ sort_order: idx + 1 })
+          .eq("id", id)
+          .eq("profile_id", profileId)
+      )
+    );
+    const firstErr = results.find((r) => r.error)?.error;
+    if (firstErr) throw wrapSupabaseError(firstErr, "practice categories reorder");
   }
 
   async deletePracticeCategory(profileId: string, id: string): Promise<void> {
@@ -2343,27 +2363,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         const { title, description, offsetDays } =
           getRevisionStageTitleAndDescription(nextStage, chName, today);
 
-        const { error: revNextErr } = await db.from("tasks").upsert(
-          {
-            profile_id: profileId,
-            term_id: data.term_id,
-            subject_id: data.subject_id,
-            chapter_id: revChapterId,
-            practice_category_id: null,
-            revision_chapter_id: revChapterId,
-            revision_stage: nextStage,
-            title,
-            description,
-            priority: "high",
-            due_date: addDaysToDateString(today, offsetDays),
-            start_date: null,
-            status: "not_started",
-            completed_at: null,
-          },
-          { onConflict: "profile_id,revision_chapter_id,revision_stage", ignoreDuplicates: true }
-        );
-        if (revNextErr) {
-          throw wrapSupabaseError(revNextErr, `3-4-7 revision ${nextStage} upsert`);
+        const { error: revNextErr } = await db.from("tasks").insert({
+          profile_id: profileId,
+          term_id: data.term_id,
+          subject_id: data.subject_id,
+          chapter_id: revChapterId,
+          practice_category_id: null,
+          revision_chapter_id: revChapterId,
+          revision_stage: nextStage,
+          title,
+          description,
+          priority: "high",
+          due_date: addDaysToDateString(today, offsetDays),
+          start_date: null,
+          status: "not_started",
+          completed_at: null,
+        });
+        if (revNextErr && revNextErr.code !== "23505") {
+          throw wrapSupabaseError(revNextErr, `3-4-7 revision ${nextStage} insert`);
         }
       }
     }

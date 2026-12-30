@@ -1168,11 +1168,12 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     profileId: string,
     input: {
       termSubjectId: string;
-      sectionKey: SectionKey;
+      sectionKey?: SectionKey;
       name: string;
     }
   ): Promise<PracticeCategoryRecord> {
     return mutateState((state) => {
+      const sectionKey = input.sectionKey ?? "main";
       const ts = state.termSubjects.find(
         (item) =>
           item.id === input.termSubjectId && item.profileId === profileId
@@ -1183,7 +1184,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         (c) =>
           c.profileId === profileId &&
           c.termSubjectId === input.termSubjectId &&
-          c.sectionKey === input.sectionKey
+          c.sectionKey === sectionKey
       );
       const maxOrder = existing.reduce(
         (max, c) => Math.max(max, c.sortOrder),
@@ -1198,7 +1199,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         id: crypto.randomUUID(),
         profileId,
         termSubjectId: input.termSubjectId,
-        sectionKey: input.sectionKey,
+        sectionKey,
         name: input.name.trim(),
         slug,
         sortOrder: maxOrder + 1,
@@ -1225,6 +1226,22 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         cat.sortOrder = patch.sortOrder;
       }
       return cat;
+    });
+  }
+
+  async reorderPracticeCategories(
+    profileId: string,
+    orderedIds: string[]
+  ): Promise<void> {
+    return mutateState((state) => {
+      orderedIds.forEach((id, index) => {
+        const cat = state.practiceCategories.find(
+          (c) => c.id === id && c.profileId === profileId
+        );
+        if (cat) {
+          cat.sortOrder = index + 1;
+        }
+      });
     });
   }
 

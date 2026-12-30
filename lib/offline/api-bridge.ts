@@ -1956,6 +1956,38 @@ function applyOptimisticMutation(
     return { status: 201, data: created };
   }
 
+  if (pathname === "/api/practice-categories" && method === "PUT") {
+    const orderedIds = Array.isArray(body?.orderedIds)
+      ? (body.orderedIds as string[])
+      : [];
+    const orderMap = new Map(orderedIds.map((cid, idx) => [cid, idx + 1]));
+    const reorderCats = (list: PracticeCategoryRecord[]) =>
+      list.map((c) =>
+        orderMap.has(c.id) ? { ...c, sortOrder: orderMap.get(c.id)! } : c
+      );
+    if (academics) {
+      writeCachedApiResponse(
+        "/api/academics",
+        {
+          ...academics,
+          practiceCategories: reorderCats(academics.practiceCategories),
+        },
+        profileId
+      );
+    }
+    if (tasksCache) {
+      writeCachedApiResponse(
+        "/api/tasks",
+        {
+          ...tasksCache,
+          practiceCategories: reorderCats(tasksCache.practiceCategories),
+        },
+        profileId
+      );
+    }
+    return { status: 200, data: { ok: true } };
+  }
+
   if (pathname.startsWith("/api/practice-categories/")) {
     const id = pathname.slice("/api/practice-categories/".length);
     if (method === "PATCH") {

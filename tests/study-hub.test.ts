@@ -4,7 +4,9 @@ import path from "path";
 import {
   aggregateStudyByDate,
   buildTermSummaries,
+  calculateChapterOrParentProgress,
   calculateChapterProgress,
+  calculateChaptersGroupProgress,
   calculateExamPercentage,
   calculateUnitsPaperProgress,
   computeDateRangeAnalytics,
@@ -51,6 +53,8 @@ import {
   computeSleepAnalytics,
 } from "@/lib/sleep/calculations";
 import { LocalStudyHubRepository } from "@/lib/db/local-store";
+import type { AcademicWorkspaceData } from "@/lib/db/repository";
+import type { ChapterRecord, PracticeCategoryRecord } from "@/types";
 
 async function createSampleProfile(
   repo: LocalStudyHubRepository,
@@ -1887,5 +1891,317 @@ describe("Unit Past Papers (20 Years) & Term Papers (3 Years) Progress Tracking"
     expect(details.sessionLogs).toHaveLength(2);
     expect(details.sessionLogs[0].startClock).toBe("14:00");
     expect(details.sessionLogs[0].endClock).toBe("15:00");
+  });
+});
+
+describe("Practice Category Customization, Subchapter Progress Rollup & Offline 3-4-7", () => {
+  const dataFile = path.join(
+    process.cwd(),
+    "data",
+    "test-practice-subchapters.json"
+  );
+  let repo: LocalStudyHubRepository;
+
+  beforeEach(async () => {
+    process.env.STUDY_HUB_DATA_FILE = dataFile;
+    await fs.rm(dataFile, { force: true });
+    repo = new LocalStudyHubRepository();
+  });
+
+  afterAll(async () => {
+    await fs.rm(dataFile, { force: true });
+    delete process.env.STUDY_HUB_DATA_FILE;
+  });
+
+  it("creates, renames, reorders, and deletes practice columns and rolls up subchapter progress without double-counting parent rows", async () => {
+  const user = await createSampleProfile(repo, "terms-custom");
+
+    const ws0 = await repo.getAcademicWorkspace(user.id);
+    const term1 = ws0.terms.find((t) => t.termNumber === 1)!;
+    const physics = ws0.subjects.find((s) => s.slug === "physics")!;
+    const physTs = ws0.termSubjects.find(
+      (ts) => ts.termId === term1.id && ts.subjectId === physics.id
+    )!;
+
+    // 1. Practice Category Create -> Rename -> Reorder -> Delete
+    const customCol = await repo.createPracticeCategory(user.id, {
+      termSubjectId: physTs.id,
+      sectionKey: "main",
+      name: "Summary Notes",
+    });
+    expect(customCol.name).toBe("Summary Notes");
+
+    const renamed = await repo.updatePracticeCategory(user.id, customCol.id, {
+      name: "Quick Notes",
+    });
+    expect(renamed.name).toBe("Quick Notes");
+
+    const wsAfterRename = await repo.getAcademicWorkspace(user.id);
+    const physCats = wsAfterRename.practiceCategories
+      .filter((c) => c.termSubjectId === physTs.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    expect(physCats.some((c) => c.name === "Quick Notes")).toBe(true);
+
+    const movedToFront = [
+      customCol.id,
+      ...physCats.filter((c) => c.id !== customCol.id).map((c) => c.id),
+    ];
+    await repo.reorderPracticeCategories(user.id, movedToFront);
+    const wsReordered = await repo.getAcademicWorkspace(user.id);
+    const physCatsReordered = wsReordered.practiceCategories
+      .filter((c) => c.termSubjectId === physTs.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    expect(physCatsReordered[0].id).toBe(customCol.id);
+
+    await repo.deletePracticeCategory(user.id, customCol.id);
+    const wsAfterDelCat = await repo.getAcademicWorkspace(user.id);
+    const remainingCats = wsAfterDelCat.practiceCategories.filter(
+      (c) => c.termSubjectId === physTs.id
+    );
+    expect(remainingCats.some((c) => c.id === customCol.id)).toBe(false);
+
+    // 2. Parent chapter with subchapters delegates progress to its subchapters (no parent practice checkboxes needed)
+    const unit = await repo.createChapterUnit(user.id, {
+      termSubjectId: physTs.id,
+      sectionKey: "main",
+      name: "Unit 01 — Mechanics",
+    });
+    const parentCh = await repo.createChapter(user.id, {
+      termSubjectId: physTs.id,
+      sectionKey: "main",
+      unitId: unit.id,
+      name: "Kinematics",
+    });
+    const subA = await repo.createChapter(user.id, {
+      termSubjectId: physTs.id,
+      sectionKey: "main",
+      unitId: unit.id,
+      parentChapterId: parentCh.id,
+      name: "1D Motion",
+    });
+    const subB = await repo.createChapter(user.id, {
+      termSubjectId: physTs.id,
+      sectionKey: "main",
+      unitId: unit.id,
+      parentChapterId: parentCh.id,
+      name: "Projectile Motion",
+    });
+
+    const fullChecked: Record<string, boolean> = {};
+    for (const c of remainingCats) {
+      fullChecked[c.id] = true;
+    }
+    await repo.updateChapter(user.id, subA.id, {
+      categoryCompletionsPatch: fullChecked,
+    });
+
+    const wsSub = await repo.getAcademicWorkspace(user.id);
+    const unitPool = wsSub.chapters.filter((c) => c.unitId === unit.id);
+    const parentFromWs = unitPool.find((c) => c.id === parentCh.id)!;
+
+    // subA is 100%, subB is 0% -> parent & unit progress both equal 50% even though parentCh has no practice ticks!
+    expect(
+      calculateChapterOrParentProgress(
+        parentFromWs,
+        unitPool,
+        remainingCats,
+        wsSub.tasks
+      )
+    ).toBe(50);
+    expect(
+      calculateChaptersGroupProgress(unitPool, remainingCats, wsSub.tasks)
+    ).toBe(50);
+
+    // Tick all columns on subB -> 100% on parent & unit
+    await repo.updateChapter(user.id, subB.id, {
+      categoryCompletionsPatch: fullChecked,
+    });
+    const wsSubFull = await repo.getAcademicWorkspace(user.id);
+    const unitPoolFull = wsSubFull.chapters.filter((c) => c.unitId === unit.id);
+    expect(
+      calculateChaptersGroupProgress(
+        unitPoolFull,
+        remainingCats,
+        wsSubFull.tasks
+      )
+    ).toBe(100);
+  });
+
+  it("handles offline practice column reordering and real-time 3-4-7 progression cleanly", async () => {
+    const env = installMockBrowserEnvironment(true);
+    const profileId = "offline-term-347-profile";
+    cacheAuthState({
+      pinEnabled: false,
+      authorized: true,
+      authenticated: true,
+      profile: {
+        id: profileId,
+        email: "offline347@studyhub.test",
+        fullName: "Offline 347 User",
+        address: "Colombo",
+        phoneNo: "0771112222",
+        zipCode: "00100",
+        school: "Ananda College",
+        gender: "Male",
+        dateOfBirth: "2008-05-05",
+        nic: "200805500001",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const cat1: PracticeCategoryRecord = {
+      id: "cat-1",
+      termSubjectId: "ts-1",
+      sectionKey: "main",
+      name: "Theory",
+      slug: "theory",
+      sortOrder: 1,
+    };
+    const cat2: PracticeCategoryRecord = {
+      id: "cat-2",
+      termSubjectId: "ts-1",
+      sectionKey: "main",
+      name: "Past Papers",
+      slug: "past-papers",
+      sortOrder: 2,
+    };
+    const ch: ChapterRecord = {
+      id: "ch-1",
+      termSubjectId: "ts-1",
+      sectionKey: "main",
+      unitId: null,
+      parentChapterId: null,
+      name: "Wave Optics",
+      learningStatus: "not_started",
+      completedDate: null,
+      notes: "",
+      targetDate: null,
+      sortOrder: 1,
+      categoryCompletions: {},
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const initialAcad = {
+      subjects: [],
+      terms: [
+        {
+          id: "term-1",
+          academicYearId: "ay-1",
+          termNumber: 1,
+          name: "Term 1",
+          status: "not_started",
+          activatedAt: null,
+          startDate: null,
+          completionDate: null,
+          targetStartDate: null,
+          targetEndDate: null,
+          sortOrder: 1,
+        },
+      ],
+      termSubjects: [
+        { id: "ts-1", termId: "term-1", subjectId: "subj-phys" },
+      ],
+      practiceCategories: [cat1, cat2],
+      chapterUnits: [],
+      unitPaperEntries: [],
+      chapters: [ch],
+      tasks: [],
+      studySessions: [],
+    };
+
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = String(input);
+      if (url === "/api/academics") {
+        return new Response(JSON.stringify(initialAcad), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    env.mockWindow.fetch = mockFetch as typeof window.fetch;
+    globalThis.fetch = env.mockWindow.fetch;
+    installOfflineFetchInterceptor({ forceReset: true });
+
+    // Seed cache online, then mutate offline
+    await window.fetch("/api/academics");
+    env.setOnline(false);
+
+    const reorderRes = await window.fetch("/api/practice-categories", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderedIds: ["cat-2", "cat-1"] }),
+    });
+    expect(reorderRes.status).toBe(200);
+
+    // Complete chapter -> Revision #1 (+3d)
+    await window.fetch("/api/chapters/ch-1", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        learningStatus: "completed",
+        completedDate: "2026-12-01",
+      }),
+    });
+
+    let cached = readCachedApiResponse<AcademicWorkspaceData>(
+      "/api/academics",
+      profileId
+    )!;
+    expect(
+      cached.practiceCategories.find((c) => c.id === "cat-2")?.sortOrder
+    ).toBe(1);
+    const rev1 = cached.tasks.find(
+      (t) => t.revisionChapterId === "ch-1" && t.revisionStage === 1
+    )!;
+    expect(rev1).toBeDefined();
+    expect(rev1.dueDate).toBe("2026-12-04");
+
+    // Complete Revision #1 -> moves to completed history & generates Revision #2 (+4d)
+    await window.fetch(`/api/tasks/${rev1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    cached = readCachedApiResponse<AcademicWorkspaceData>(
+      "/api/academics",
+      profileId
+    )!;
+    const rev2 = cached.tasks.find(
+      (t) => t.revisionChapterId === "ch-1" && t.revisionStage === 2
+    )!;
+    expect(rev2).toBeDefined();
+    expect(rev2.status).toBe("not_started");
+
+    // Complete Revision #2 -> moves to completed history & generates Revision #3 (+7d)
+    await window.fetch(`/api/tasks/${rev2.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    cached = readCachedApiResponse<AcademicWorkspaceData>(
+      "/api/academics",
+      profileId
+    )!;
+    const rev3 = cached.tasks.find(
+      (t) => t.revisionChapterId === "ch-1" && t.revisionStage === 3
+    )!;
+    expect(rev3).toBeDefined();
+
+    // Complete Revision #3 -> all 3 revisions now reside in completed history, 0 active left
+    await window.fetch(`/api/tasks/${rev3.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    cached = readCachedApiResponse<AcademicWorkspaceData>(
+      "/api/academics",
+      profileId
+    )!;
+    expect(cached.tasks.filter((t) => t.status !== "completed")).toHaveLength(
+      0
+    );
+    expect(cached.tasks.filter((t) => t.status === "completed")).toHaveLength(
+      3
+    );
   });
 });

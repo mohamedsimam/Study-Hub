@@ -19,3 +19,18 @@ export async function POST(req: Request) {
     return handleApiError(err);
   }
 }
+
+export async function PUT(req: Request) {
+  const auth = await requireAuthenticatedProfile();
+  if ("response" in auth) return auth.response;
+  try {
+    const body = (await req.json()) as { orderedIds?: string[] };
+    await getRepository().reorderPracticeCategories(
+      auth.profile.id,
+      body.orderedIds ?? []
+    );
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
