@@ -23,6 +23,7 @@ import type { AcademicWorkspaceData } from "@/lib/db/repository";
 import { applyOptimisticStudySessionToCaches } from "@/lib/offline/api-bridge";
 import {
   cacheAcademicWorkspace,
+  enqueueStudySessions,
   flushQueuedStudySessions,
   readCachedAcademicWorkspace,
   readPendingStudySessions,
@@ -48,6 +49,39 @@ function formatHms(seconds: number): string {
   return formatTimerHms(seconds);
 }
 
+function buildSessionPayloads(
+  timer: PersistedTimerState,
+  nowMs: number
+): { payloads: QueuedStudySession[]; activeSeconds: number } | null {
+  if (!timer.startedAtMs || timer.status === "idle") return null;
+  const { activeSeconds } = computeElapsedActiveSeconds(timer, nowMs);
+  if (activeSeconds < 1) return null;
+  const finalized = closeCurrentSegment(timer, nowMs);
+  const segments = finalized.state.laps.filter(
+    (lap) => lap.activeDurationSeconds >= 1
+  );
+  if (segments.length === 0) return null;
+  const useOriginalId = segments.length === 1 && timer.laps.length === 0;
+  const payloads: QueuedStudySession[] = segments.map((lap, index) => ({
+    clientSessionId: useOriginalId ? timer.clientSessionId : lap.clientSessionId,
+    termId: timer.termId,
+    subjectId: timer.subjectId,
+    chapterId: lap.chapterId || null,
+    taskId: lap.taskId || null,
+    category: lap.category,
+    source: "timer",
+    startedAt: new Date(lap.startedAtMs).toISOString(),
+    endedAt: new Date(lap.endedAtMs).toISOString(),
+    activeDurationSeconds: lap.activeDurationSeconds,
+    pausedDurationSeconds: lap.pausedDurationSeconds,
+    notes:
+      segments.length > 1
+        ? [timer.notes.trim(), `Lap ${index + 1}`].filter(Boolean).join(" · ")
+        : timer.notes,
+  }));
+  return { payloads, activeSeconds };
+}
+
 export function StudyTimerView() {
   const [workspace, setWorkspace] = useState<AcademicWorkspaceData | null>(
     null
@@ -62,7 +96,13 @@ export function StudyTimerView() {
   const [clockTime, setClockTime] = useState("");
   const [clockDate, setClockDate] = useState("");
   const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
+  const [hydrated, setHydrated] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const timerRef = useRef<PersistedTimerState>(timer);
+
+  useEffect(() => {
+    timerRef.current = timer;
+  }, [timer]);
 
   useEffect(() => {
     const updateClock = () => {
@@ -149,27 +189,34 @@ export function StudyTimerView() {
 
   useEffect(() => {
     const id = setTimeout(() => {
-      const raw = window.localStorage.getItem(TIMER_STORAGE_KEY);
-      if (!raw) return;
+      let restored: PersistedTimerState | null = null;
       try {
-        const parsed = normalizePersistedTimerState(JSON.parse(raw));
-        if (parsed && parsed.status !== "idle" && parsed.startedAtMs) {
-          setTimer(parsed);
+        const raw = window.localStorage.getItem(TIMER_STORAGE_KEY);
+        if (raw) {
+          const parsed = normalizePersistedTimerState(JSON.parse(raw));
+          if (parsed && parsed.status !== "idle" && parsed.startedAtMs) {
+            restored = parsed;
+          } else {
+            window.localStorage.removeItem(TIMER_STORAGE_KEY);
+          }
         }
       } catch {
         window.localStorage.removeItem(TIMER_STORAGE_KEY);
       }
+      if (restored) setTimer(restored);
+      setHydrated(true);
     }, 0);
     return () => clearTimeout(id);
   }, []);
 
   useEffect(() => {
+    if (!hydrated) return;
     if (timer.status === "idle") {
       window.localStorage.removeItem(TIMER_STORAGE_KEY);
     } else {
       window.localStorage.setItem(TIMER_STORAGE_KEY, JSON.stringify(timer));
     }
-  }, [timer]);
+  }, [timer, hydrated]);
 
   useEffect(() => {
     const sync = () => {
@@ -194,6 +241,53 @@ export function StudyTimerView() {
       setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  useEffect(() => {
+    const finalizeOnPageHide = () => {
+      const built = buildSessionPayloads(timerRef.current, Date.now());
+      if (!built) return;
+      try {
+        enqueueStudySessions(built.payloads);
+        window.localStorage.removeItem(TIMER_STORAGE_KEY);
+      } catch {
+        // Storage unavailable during unload — skip local persistence.
+      }
+      if (typeof navigator !== "undefined" && navigator.onLine) {
+        for (const payload of built.payloads) {
+          void fetch("/api/study-sessions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-study-hub-direct": "1",
+            },
+            body: JSON.stringify(payload),
+            keepalive: true,
+          }).catch(() => undefined);
+        }
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setTimer((prev) =>
+        createIdleTimerState({
+          termId: prev.termId,
+          subjectId: prev.subjectId,
+          chapterId: prev.chapterId,
+          taskId: prev.taskId,
+          category: prev.category,
+        })
+      );
+      setDisplaySeconds(0);
+      setPausedSeconds(0);
+      setLapSeconds(0);
+    };
+    window.addEventListener("pagehide", finalizeOnPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("pagehide", finalizeOnPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, []);
 
   const toggleFullscreen = async () => {
@@ -306,47 +400,16 @@ export function StudyTimerView() {
   };
 
   const handleStopAndSave = async () => {
-    if (!timer.startedAtMs || saving) return;
-    const nowMs = Date.now();
-    const { activeSeconds } = computeElapsedActiveSeconds(timer, nowMs);
-    if (activeSeconds < 1) {
+    if (saving) return;
+    const built = buildSessionPayloads(timer, Date.now());
+    if (!built) {
       setFeedback("Study for at least 1 second before saving.");
       return;
     }
+    const { payloads, activeSeconds } = built;
 
     setSaving(true);
     try {
-      const finalized = closeCurrentSegment(timer, nowMs);
-      const segments = finalized.state.laps.filter(
-        (lap) => lap.activeDurationSeconds >= 1
-      );
-      if (segments.length === 0) {
-        setFeedback("Study for at least 1 second before saving.");
-        setSaving(false);
-        return;
-      }
-
-      const useOriginalId = segments.length === 1 && timer.laps.length === 0;
-      const payloads: QueuedStudySession[] = segments.map((lap, index) => ({
-        clientSessionId: useOriginalId
-          ? timer.clientSessionId
-          : lap.clientSessionId,
-        termId: timer.termId,
-        subjectId: timer.subjectId,
-        chapterId: lap.chapterId || null,
-        taskId: lap.taskId || null,
-        category: lap.category,
-        source: "timer",
-        startedAt: new Date(lap.startedAtMs).toISOString(),
-        endedAt: new Date(lap.endedAtMs).toISOString(),
-        activeDurationSeconds: lap.activeDurationSeconds,
-        pausedDurationSeconds: lap.pausedDurationSeconds,
-        notes:
-          segments.length > 1
-            ? [timer.notes.trim(), `Lap ${index + 1}`].filter(Boolean).join(" · ")
-            : timer.notes,
-      }));
-
       const result = await saveStudySessionsWithOfflineFallback(payloads);
       if (result === "queued") {
         for (const p of payloads) {
@@ -370,7 +433,7 @@ export function StudyTimerView() {
       const totalLabel = formatHms(activeSeconds);
       setFeedback(
         result === "synced"
-          ? `Saved ${totalLabel} (${segments.length} lap${segments.length === 1 ? "" : "s"}) to Study History & Analytics.`
+          ? `Saved ${totalLabel} (${payloads.length} lap${payloads.length === 1 ? "" : "s"}) to Study History & Analytics.`
           : `Saved ${totalLabel} on this device. It will sync to the database when you are back online.`
       );
       await loadWorkspace();
