@@ -28,24 +28,37 @@ export interface CachedAuthState {
 }
 
 function canUseStorage(): boolean {
-  return typeof window !== "undefined";
+  if (typeof window === "undefined") return false;
+  try {
+    return Boolean(window.localStorage);
+  } catch {
+    return false;
+  }
 }
 
 function readJson<T>(key: string): T | null {
   if (!canUseStorage()) return null;
-  const raw = window.localStorage.getItem(key);
-  if (!raw) return null;
   try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
     return JSON.parse(raw) as T;
   } catch {
-    window.localStorage.removeItem(key);
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // Ignore storage restriction
+    }
     return null;
   }
 }
 
 function writeJson(key: string, value: unknown): void {
   if (!canUseStorage()) return;
-  window.localStorage.setItem(key, JSON.stringify(value));
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore quota / security errors
+  }
 }
 
 export function readPendingStudySessions(): QueuedStudySession[] {

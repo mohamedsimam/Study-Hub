@@ -1741,8 +1741,8 @@ function applyOptimisticMutation(
 
   // 3. /api/chapter-units & /api/chapter-units/[id]
   if (pathname === "/api/chapter-units" && method === "POST") {
-    const existingCount =
-      academics?.chapterUnits.filter(
+  const existingCount =
+      (academics?.chapterUnits ?? []).filter(
         (u) => u.termSubjectId === String(body?.termSubjectId ?? "")
       ).length ?? 0;
     const created: ChapterUnitRecord = {
@@ -1759,7 +1759,10 @@ function applyOptimisticMutation(
     if (academics) {
       writeCachedApiResponse(
         "/api/academics",
-        { ...academics, chapterUnits: [...academics.chapterUnits, created] },
+        {
+          ...academics,
+          chapterUnits: [...(academics.chapterUnits ?? []), created],
+        },
         profileId
       );
     }
@@ -1776,7 +1779,7 @@ function applyOptimisticMutation(
         "/api/academics",
         {
           ...academics,
-          chapterUnits: academics.chapterUnits.map((u) =>
+          chapterUnits: (academics.chapterUnits ?? []).map((u) =>
             orderMap.has(u.id) ? { ...u, sortOrder: orderMap.get(u.id)! } : u
           ),
         },
@@ -1791,7 +1794,7 @@ function applyOptimisticMutation(
     if (method === "PATCH") {
       let updatedUnit: ChapterUnitRecord | null = null;
       if (academics) {
-        const nextUnits = academics.chapterUnits.map((u) => {
+        const nextUnits = (academics.chapterUnits ?? []).map((u) => {
           if (u.id !== id) return u;
           updatedUnit = { ...u, ...(body as Partial<ChapterUnitRecord>), updatedAt: nowIso };
           return updatedUnit;
@@ -1810,7 +1813,9 @@ function applyOptimisticMutation(
           "/api/academics",
           {
             ...academics,
-            chapterUnits: academics.chapterUnits.filter((u) => u.id !== id),
+            chapterUnits: (academics.chapterUnits ?? []).filter(
+              (u) => u.id !== id
+            ),
             unitPaperEntries: (academics.unitPaperEntries ?? []).filter(
               (p) => p.unitId !== id
             ),

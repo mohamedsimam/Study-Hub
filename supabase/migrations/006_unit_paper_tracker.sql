@@ -35,10 +35,13 @@ CREATE TRIGGER trg_unit_paper_entries_updated_at
 
 ALTER TABLE unit_paper_entries ENABLE ROW LEVEL SECURITY;
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON unit_paper_entries TO anon, authenticated;
-
-DROP POLICY IF EXISTS study_hub_server_access ON unit_paper_entries;
-CREATE POLICY study_hub_server_access ON unit_paper_entries
-  FOR ALL TO anon, authenticated
-  USING (study_hub_private.request_allowed())
-  WITH CHECK (study_hub_private.request_allowed());
+-- Attach the private gate policy ONLY when study_hub_private is installed
+-- (Option B: publishable key + gate). Option A (service_role key) bypasses RLS safely.
+DO $$
+BEGIN
+  IF to_regprocedure('study_hub_private.request_allowed()') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON unit_paper_entries TO anon, authenticated;';
+    EXECUTE 'DROP POLICY IF EXISTS study_hub_server_access ON unit_paper_entries;';
+    EXECUTE 'CREATE POLICY study_hub_server_access ON unit_paper_entries FOR ALL TO anon, authenticated USING (study_hub_private.request_allowed()) WITH CHECK (study_hub_private.request_allowed());';
+  END IF;
+END $$;
