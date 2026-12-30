@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Clock,
+  Flag,
   Maximize2,
   Minimize2,
   Pause,
@@ -12,11 +14,29 @@ import {
 } from "lucide-react";
 import { Card, PageHeader } from "@/components/shared/UI";
 import { getStudyCategoriesForSubject } from "@/lib/constants/subjects";
+import {
+  formatColomboDateLabel,
+  formatColomboTime,
+  toColomboDateString,
+} from "@/lib/date/colombo";
 import type { AcademicWorkspaceData } from "@/lib/db/repository";
+import { applyOptimisticStudySessionToCaches } from "@/lib/offline/api-bridge";
+import {
+  cacheAcademicWorkspace,
+  flushQueuedStudySessions,
+  readCachedAcademicWorkspace,
+  readPendingStudySessions,
+  saveStudySessionsWithOfflineFallback,
+  type QueuedStudySession,
+} from "@/lib/offline/sync";
 import {
   TIMER_STORAGE_KEY,
+  closeCurrentSegment,
   computeElapsedActiveSeconds,
+  computeSegmentElapsedSeconds,
+  createIdleTimerState,
   formatTimerHms,
+  normalizePersistedTimerState,
   type PersistedTimerState,
 } from "@/lib/timer/elapsed";
 import type { StudyCategory } from "@/types";
@@ -32,65 +52,117 @@ export function StudyTimerView() {
   const [workspace, setWorkspace] = useState<AcademicWorkspaceData | null>(
     null
   );
-  const [timer, setTimer] = useState<PersistedTimerState>({
-    clientSessionId: "",
-    status: "idle",
-    startedAtMs: null,
-    pausedAtMs: null,
-    accumulatedPausedMs: 0,
-    termId: "",
-    subjectId: "",
-    chapterId: "",
-    taskId: "",
-    category: "theory",
-    notes: "",
-  });
+  const [timer, setTimer] = useState<PersistedTimerState>(createIdleTimerState());
   const [displaySeconds, setDisplaySeconds] = useState(0);
   const [pausedSeconds, setPausedSeconds] = useState(0);
+  const [lapSeconds, setLapSeconds] = useState(0);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [clockTime, setClockTime] = useState("");
+  const [clockDate, setClockDate] = useState("");
+  const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    const updateClock = () => {
+      const now = Date.now();
+      setClockTime(formatColomboTime(now));
+      setClockDate(
+        formatColomboDateLabel(toColomboDateString(now), {
+          weekday: "short",
+          month: "short",
+          day: "numeric",
+        })
+      );
+      setPendingOfflineCount(readPendingStudySessions().length);
+    };
+    const initId = window.setTimeout(updateClock, 0);
+    const intervalId = window.setInterval(updateClock, 1000);
+    const onQueueChanged = () => {
+      setPendingOfflineCount(readPendingStudySessions().length);
+    };
+    window.addEventListener("study-hub-offline-queue-changed", onQueueChanged);
+    window.addEventListener("study-hub-offline-synced", onQueueChanged);
+    return () => {
+      window.clearTimeout(initId);
+      window.clearInterval(intervalId);
+      window.removeEventListener(
+        "study-hub-offline-queue-changed",
+        onQueueChanged
+      );
+      window.removeEventListener("study-hub-offline-synced", onQueueChanged);
+    };
+  }, []);
+
   const loadWorkspace = useCallback(async () => {
-    const res = await fetch("/api/academics", { cache: "no-store" });
-    if (res.ok) {
+    const cached = readCachedAcademicWorkspace();
+    if (cached) {
+      setWorkspace(cached);
+      setTimer((prev) => ({
+        ...prev,
+        termId: prev.termId || cached.terms[0]?.id || "",
+        subjectId: prev.subjectId || cached.subjects[0]?.id || "",
+      }));
+    }
+
+    try {
+      const res = await fetch("/api/academics", { cache: "no-store" });
+      if (!res.ok) return;
       const json = (await res.json()) as AcademicWorkspaceData;
+      cacheAcademicWorkspace(json);
       setWorkspace(json);
       setTimer((prev) => ({
         ...prev,
         termId: prev.termId || json.terms[0]?.id || "",
         subjectId: prev.subjectId || json.subjects[0]?.id || "",
       }));
+    } catch {
+      if (!cached) {
+        setFeedback("Offline — using last saved subjects and chapters on this device.");
+      }
     }
   }, []);
 
   useEffect(() => {
     const id = setTimeout(() => {
       void loadWorkspace();
+      void flushQueuedStudySessions();
     }, 0);
     return () => clearTimeout(id);
   }, [loadWorkspace]);
 
-  // Recover active timer session from localStorage after refresh
+  useEffect(() => {
+    const onOnline = () => {
+      void flushQueuedStudySessions().then((result) => {
+        if (result.flushed > 0) {
+          setFeedback(
+            `Synced ${result.flushed} saved session${result.flushed === 1 ? "" : "s"} to the database.`
+          );
+        }
+      });
+      void loadWorkspace();
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [loadWorkspace]);
+
   useEffect(() => {
     const id = setTimeout(() => {
       const raw = window.localStorage.getItem(TIMER_STORAGE_KEY);
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as PersistedTimerState;
-          if (parsed.status !== "idle" && parsed.startedAtMs) {
-            setTimer(parsed);
-          }
-        } catch {
-          window.localStorage.removeItem(TIMER_STORAGE_KEY);
+      if (!raw) return;
+      try {
+        const parsed = normalizePersistedTimerState(JSON.parse(raw));
+        if (parsed && parsed.status !== "idle" && parsed.startedAtMs) {
+          setTimer(parsed);
         }
+      } catch {
+        window.localStorage.removeItem(TIMER_STORAGE_KEY);
       }
     }, 0);
     return () => clearTimeout(id);
   }, []);
 
-  // Persist timer state changes
   useEffect(() => {
     if (timer.status === "idle") {
       window.localStorage.removeItem(TIMER_STORAGE_KEY);
@@ -99,13 +171,15 @@ export function StudyTimerView() {
     }
   }, [timer]);
 
-  // Timestamp-driven tick (never drifts or counts paused time)
   useEffect(() => {
     const sync = () => {
+      const now = Date.now();
       const { activeSeconds, pausedSeconds: pSec } =
-        computeElapsedActiveSeconds(timer, Date.now());
+        computeElapsedActiveSeconds(timer, now);
+      const segment = computeSegmentElapsedSeconds(timer, now);
       setDisplaySeconds(activeSeconds);
       setPausedSeconds(pSec);
+      setLapSeconds(segment.activeSeconds);
     };
     sync();
     if (timer.status === "running") {
@@ -132,15 +206,24 @@ export function StudyTimerView() {
 
   const handleStart = () => {
     if (!timer.termId || !timer.subjectId) return;
+    const now = Date.now();
     setFeedback("");
-    setTimer((prev) => ({
-      ...prev,
-      clientSessionId: crypto.randomUUID(),
-      status: "running",
-      startedAtMs: Date.now(),
-      pausedAtMs: null,
-      accumulatedPausedMs: 0,
-    }));
+    setTimer((prev) =>
+      createIdleTimerState({
+        ...prev,
+        clientSessionId: crypto.randomUUID(),
+        status: "running",
+        startedAtMs: now,
+        pausedAtMs: null,
+        accumulatedPausedMs: 0,
+        laps: [],
+        segmentStartedAtMs: now,
+        segmentAccumulatedPausedMs: 0,
+        lapDraftOpen: false,
+        lapDraftCategory: prev.category,
+        lapDraftChapterId: prev.chapterId,
+      })
+    );
   };
 
   const handlePause = () => {
@@ -160,29 +243,72 @@ export function StudyTimerView() {
       status: "running",
       pausedAtMs: null,
       accumulatedPausedMs: prev.accumulatedPausedMs + pauseSpan,
+      segmentAccumulatedPausedMs: prev.segmentAccumulatedPausedMs + pauseSpan,
     }));
   };
 
   const handleDiscard = () => {
-    setTimer((prev) => ({
-      ...prev,
-      clientSessionId: "",
-      status: "idle",
-      startedAtMs: null,
-      pausedAtMs: null,
-      accumulatedPausedMs: 0,
-    }));
+    setTimer((prev) =>
+      createIdleTimerState({
+        termId: prev.termId,
+        subjectId: prev.subjectId,
+        chapterId: prev.chapterId,
+        taskId: prev.taskId,
+        category: prev.category,
+        notes: "",
+      })
+    );
     setDisplaySeconds(0);
     setPausedSeconds(0);
+    setLapSeconds(0);
     setFeedback("Session discarded.");
+  };
+
+  const handleAddLap = () => {
+    if (timer.status === "idle" || timer.lapDraftOpen) return;
+    const segment = computeSegmentElapsedSeconds(timer, Date.now());
+    if (segment.activeSeconds < 1) {
+      setFeedback("Study at least 1 second on this lap before adding another.");
+      return;
+    }
+    setFeedback("");
+    setTimer((prev) => ({
+      ...prev,
+      lapDraftOpen: true,
+      lapDraftCategory: prev.category,
+      lapDraftChapterId: prev.chapterId,
+    }));
+  };
+
+  const handleContinueLap = () => {
+    if (!timer.lapDraftOpen) return;
+    const now = Date.now();
+    const segment = computeSegmentElapsedSeconds(timer, now);
+    if (segment.activeSeconds < 1) {
+      setFeedback("Study at least 1 second on this lap before continuing.");
+      return;
+    }
+    setTimer((prev) => {
+      const closed = closeCurrentSegment(prev, now);
+      return {
+        ...closed.state,
+        status: "running",
+        pausedAtMs: null,
+        category: prev.lapDraftCategory,
+        chapterId: prev.lapDraftChapterId,
+        taskId: "",
+        lapDraftOpen: false,
+        lapDraftCategory: prev.lapDraftCategory,
+        lapDraftChapterId: prev.lapDraftChapterId,
+      };
+    });
+    setFeedback("Lap saved locally. Timer continues with the new category and chapter.");
   };
 
   const handleStopAndSave = async () => {
     if (!timer.startedAtMs || saving) return;
     const nowMs = Date.now();
-    const { activeSeconds, pausedSeconds: pSec } =
-      computeElapsedActiveSeconds(timer, nowMs);
-
+    const { activeSeconds } = computeElapsedActiveSeconds(timer, nowMs);
     if (activeSeconds < 1) {
       setFeedback("Study for at least 1 second before saving.");
       return;
@@ -190,42 +316,62 @@ export function StudyTimerView() {
 
     setSaving(true);
     try {
-      const res = await fetch("/api/study-sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          clientSessionId: timer.clientSessionId,
-          termId: timer.termId,
-          subjectId: timer.subjectId,
-          chapterId: timer.chapterId || null,
-          taskId: timer.taskId || null,
-          category: timer.category,
-          source: "timer",
-          startedAt: new Date(timer.startedAtMs).toISOString(),
-          endedAt: new Date(nowMs).toISOString(),
-          activeDurationSeconds: activeSeconds,
-          pausedDurationSeconds: pSec,
-          notes: timer.notes,
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || "Failed to save study session.");
+      const finalized = closeCurrentSegment(timer, nowMs);
+      const segments = finalized.state.laps.filter(
+        (lap) => lap.activeDurationSeconds >= 1
+      );
+      if (segments.length === 0) {
+        setFeedback("Study for at least 1 second before saving.");
+        setSaving(false);
+        return;
       }
 
-      setTimer((prev) => ({
-        ...prev,
-        clientSessionId: "",
-        status: "idle",
-        startedAtMs: null,
-        pausedAtMs: null,
-        accumulatedPausedMs: 0,
-        notes: "",
+      const useOriginalId = segments.length === 1 && timer.laps.length === 0;
+      const payloads: QueuedStudySession[] = segments.map((lap, index) => ({
+        clientSessionId: useOriginalId
+          ? timer.clientSessionId
+          : lap.clientSessionId,
+        termId: timer.termId,
+        subjectId: timer.subjectId,
+        chapterId: lap.chapterId || null,
+        taskId: lap.taskId || null,
+        category: lap.category,
+        source: "timer",
+        startedAt: new Date(lap.startedAtMs).toISOString(),
+        endedAt: new Date(lap.endedAtMs).toISOString(),
+        activeDurationSeconds: lap.activeDurationSeconds,
+        pausedDurationSeconds: lap.pausedDurationSeconds,
+        notes:
+          segments.length > 1
+            ? [timer.notes.trim(), `Lap ${index + 1}`].filter(Boolean).join(" · ")
+            : timer.notes,
       }));
+
+      const result = await saveStudySessionsWithOfflineFallback(payloads);
+      if (result === "queued") {
+        for (const p of payloads) {
+          applyOptimisticStudySessionToCaches(p);
+        }
+      }
+      setPendingOfflineCount(readPendingStudySessions().length);
+      setTimer((prev) =>
+        createIdleTimerState({
+          termId: prev.termId,
+          subjectId: prev.subjectId,
+          chapterId: prev.chapterId,
+          taskId: prev.taskId,
+          category: prev.category,
+          notes: "",
+        })
+      );
       setDisplaySeconds(0);
       setPausedSeconds(0);
+      setLapSeconds(0);
+      const totalLabel = formatHms(activeSeconds);
       setFeedback(
-        `Saved ${formatHms(activeSeconds)} to Study History & Analytics.`
+        result === "synced"
+          ? `Saved ${totalLabel} (${segments.length} lap${segments.length === 1 ? "" : "s"}) to Study History & Analytics.`
+          : `Saved ${totalLabel} on this device. It will sync to the database when you are back online.`
       );
       await loadWorkspace();
     } catch (err) {
@@ -250,6 +396,21 @@ export function StudyTimerView() {
       t.status !== "completed" &&
       (!timer.chapterId || t.chapterId === timer.chapterId)
   );
+  const categoryOptions = getStudyCategoriesForSubject(
+    (workspace?.subjects ?? []).find((s) => s.id === timer.subjectId)?.slug
+  );
+  const chapterName = (id: string) =>
+    availableChapters.find((c) => c.id === id)?.name || "General Subject Study";
+  const categoryLabel = (key: StudyCategory) =>
+    categoryOptions.find((c) => c.key === key)?.label ?? key;
+  const sessionLocked = timer.status !== "idle";
+  const categoryChapterLocked = sessionLocked && !timer.lapDraftOpen;
+  const selectedCategory = timer.lapDraftOpen
+    ? timer.lapDraftCategory
+    : timer.category;
+  const selectedChapterId = timer.lapDraftOpen
+    ? timer.lapDraftChapterId
+    : timer.chapterId;
 
   return (
     <div
@@ -262,7 +423,7 @@ export function StudyTimerView() {
     >
       <PageHeader
         title="Distraction-Free Study Timer"
-        subtitle="Timestamp-accurate tracking that survives browser refresh, excludes paused time, and feeds Study History & Analytics."
+        subtitle="Timestamp-accurate tracking that works offline, survives refresh, supports laps, and syncs to Study History when you reconnect."
         actions={
           <button
             onClick={toggleFullscreen}
@@ -290,7 +451,6 @@ export function StudyTimerView() {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Session Context Selector */}
         <Card className="lg:col-span-5 space-y-3.5 text-xs">
           <h2 className="text-sm font-semibold">Session Details</h2>
           <div>
@@ -298,7 +458,7 @@ export function StudyTimerView() {
               Term
             </label>
             <select
-              disabled={timer.status !== "idle"}
+              disabled={sessionLocked}
               value={timer.termId}
               onChange={(e) =>
                 setTimer({
@@ -306,6 +466,7 @@ export function StudyTimerView() {
                   termId: e.target.value,
                   chapterId: "",
                   taskId: "",
+                  lapDraftChapterId: "",
                 })
               }
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
@@ -323,7 +484,7 @@ export function StudyTimerView() {
               Subject
             </label>
             <select
-              disabled={timer.status !== "idle"}
+              disabled={sessionLocked}
               value={timer.subjectId}
               onChange={(e) =>
                 setTimer({
@@ -331,6 +492,7 @@ export function StudyTimerView() {
                   subjectId: e.target.value,
                   chapterId: "",
                   taskId: "",
+                  lapDraftChapterId: "",
                 })
               }
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
@@ -348,20 +510,19 @@ export function StudyTimerView() {
               Study Category
             </label>
             <select
-              disabled={timer.status !== "idle"}
-              value={timer.category}
-              onChange={(e) =>
-                setTimer({
-                  ...timer,
-                  category: e.target.value as StudyCategory,
-                })
-              }
+              disabled={categoryChapterLocked}
+              value={selectedCategory}
+              onChange={(e) => {
+                const category = e.target.value as StudyCategory;
+                if (timer.lapDraftOpen) {
+                  setTimer({ ...timer, lapDraftCategory: category });
+                } else {
+                  setTimer({ ...timer, category, lapDraftCategory: category });
+                }
+              }}
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
             >
-              {getStudyCategoriesForSubject(
-                (workspace?.subjects ?? []).find((s) => s.id === timer.subjectId)
-                  ?.slug
-              ).map((c) => (
+              {categoryOptions.map((c) => (
                 <option key={c.key} value={c.key}>
                   {c.label}
                 </option>
@@ -374,11 +535,21 @@ export function StudyTimerView() {
               Chapter (optional)
             </label>
             <select
-              disabled={timer.status !== "idle"}
-              value={timer.chapterId}
-              onChange={(e) =>
-                setTimer({ ...timer, chapterId: e.target.value, taskId: "" })
-              }
+              disabled={categoryChapterLocked}
+              value={selectedChapterId}
+              onChange={(e) => {
+                const chapterId = e.target.value;
+                if (timer.lapDraftOpen) {
+                  setTimer({ ...timer, lapDraftChapterId: chapterId });
+                } else {
+                  setTimer({
+                    ...timer,
+                    chapterId,
+                    taskId: "",
+                    lapDraftChapterId: chapterId,
+                  });
+                }
+              }}
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
             >
               <option value="">General Subject Study</option>
@@ -395,7 +566,7 @@ export function StudyTimerView() {
               Associated Task (optional)
             </label>
             <select
-              disabled={timer.status !== "idle"}
+              disabled={sessionLocked}
               value={timer.taskId}
               onChange={(e) => setTimer({ ...timer, taskId: e.target.value })}
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 disabled:opacity-60"
@@ -421,21 +592,50 @@ export function StudyTimerView() {
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2"
             />
           </div>
+
+          {timer.lapDraftOpen && (
+            <button
+              type="button"
+              onClick={handleContinueLap}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
+            >
+              Continue with this category & chapter
+            </button>
+          )}
         </Card>
 
-        {/* Live Stopwatch Display */}
-        <Card className="lg:col-span-7 flex flex-col items-center justify-center py-12 px-6 text-center">
-          <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-secondary)]">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                timer.status === "running"
-                  ? "bg-emerald-400 animate-pulse"
-                  : timer.status === "paused"
-                    ? "bg-amber-400"
-                    : "bg-slate-500"
-              }`}
-            />
-            <span className="capitalize">{timer.status}</span>
+        <Card className="lg:col-span-7 flex flex-col items-center justify-center py-10 px-6 text-center">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-secondary)]">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  timer.status === "running"
+                    ? "bg-emerald-400 animate-pulse"
+                    : timer.status === "paused"
+                      ? "bg-amber-400"
+                      : "bg-slate-500"
+                }`}
+              />
+              <span className="capitalize">{timer.status}</span>
+            </div>
+
+            {clockTime && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-secondary)] tabular-nums">
+                <Clock className="h-3.5 w-3.5 text-blue-500" />
+                <span>{clockDate}</span>
+                <span>·</span>
+                <span className="text-[var(--text-primary)]">{clockTime}</span>
+              </div>
+            )}
+
+            {pendingOfflineCount > 0 && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+                <span>
+                  {pendingOfflineCount} offline session
+                  {pendingOfflineCount === 1 ? "" : "s"} awaiting sync
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="mt-6 text-5xl sm:text-7xl font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
@@ -445,6 +645,72 @@ export function StudyTimerView() {
           <div className="mt-3 text-xs text-[var(--text-muted)] tabular-nums">
             Paused duration excluded: {formatHms(pausedSeconds)}
           </div>
+          {timer.status !== "idle" && (
+            <div className="mt-1 text-xs text-[var(--text-secondary)] tabular-nums">
+              Current lap: {formatHms(lapSeconds)}
+              {timer.laps.length > 0 ? ` · Lap ${timer.laps.length + 1}` : ""}
+            </div>
+          )}
+
+          {timer.lapDraftOpen && (
+            <div className="mt-5 w-full max-w-md rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-4 text-left space-y-3">
+              <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                Next Lap Settings — choose category & chapter, then click Continue
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <label className="block mb-1 text-[var(--text-secondary)]">
+                    Study Category
+                  </label>
+                  <select
+                    value={selectedCategory}
+                    onChange={(e) =>
+                      setTimer({
+                        ...timer,
+                        lapDraftCategory: e.target.value as StudyCategory,
+                      })
+                    }
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2"
+                  >
+                    {categoryOptions.map((c) => (
+                      <option key={c.key} value={c.key}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 text-[var(--text-secondary)]">
+                    Chapter (optional)
+                  </label>
+                  <select
+                    value={selectedChapterId}
+                    onChange={(e) =>
+                      setTimer({
+                        ...timer,
+                        lapDraftChapterId: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2"
+                  >
+                    <option value="">General Subject Study</option>
+                    {availableChapters.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleContinueLap}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                Continue
+              </button>
+            </div>
+          )}
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
             {timer.status === "idle" && (
@@ -481,6 +747,13 @@ export function StudyTimerView() {
             {timer.status !== "idle" && (
               <>
                 <button
+                  onClick={timer.lapDraftOpen ? handleContinueLap : handleAddLap}
+                  className="inline-flex items-center gap-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-3 text-sm font-medium hover:bg-[var(--bg-muted)]"
+                >
+                  <Flag className="h-4 w-4" />
+                  <span>{timer.lapDraftOpen ? "Continue" : "Add Lap"}</span>
+                </button>
+                <button
                   onClick={handleStopAndSave}
                   disabled={saving}
                   className="inline-flex items-center gap-2 rounded-2xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
@@ -502,9 +775,44 @@ export function StudyTimerView() {
               </>
             )}
           </div>
+
+          {(timer.laps.length > 0 || timer.status !== "idle") && (
+            <div className="mt-8 w-full max-w-lg text-left">
+              <h3 className="text-xs font-semibold text-[var(--text-secondary)] mb-2">
+                Laps
+              </h3>
+              <ul className="space-y-1.5 text-xs">
+                {timer.laps.map((lap, index) => (
+                  <li
+                    key={lap.clientSessionId}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2"
+                  >
+                    <span className="text-[var(--text-secondary)]">
+                      Lap {index + 1} · {categoryLabel(lap.category)} ·{" "}
+                      {chapterName(lap.chapterId)}
+                    </span>
+                    <span className="tabular-nums font-medium">
+                      {formatHms(lap.activeDurationSeconds)}
+                    </span>
+                  </li>
+                ))}
+                {timer.status !== "idle" && (
+                  <li className="flex items-center justify-between gap-3 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2">
+                    <span className="text-[var(--text-secondary)]">
+                      Lap {timer.laps.length + 1} · {categoryLabel(timer.category)}{" "}
+                      · {chapterName(timer.chapterId)}
+                      {timer.lapDraftOpen ? " (change next, then Continue)" : ""}
+                    </span>
+                    <span className="tabular-nums font-medium">
+                      {formatHms(lapSeconds)}
+                    </span>
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
         </Card>
       </div>
     </div>
   );
 }
-

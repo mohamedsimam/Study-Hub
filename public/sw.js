@@ -1,15 +1,37 @@
-const CACHE_NAME = "study-hub-pwa-v3";
+const CACHE_NAME = "study-hub-pwa-v5";
+const RSC_CACHE_NAME = "study-hub-rsc-v5";
 const STATIC_ASSETS = [
+  "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/icon-maskable-512.png",
+];
+const APP_SHELL_ROUTES = [
+  "/dashboard",
+  "/daily-tracker",
+  "/timetable",
+  "/terms",
+  "/tasks",
+  "/timer",
+  "/history",
+  "/analytics",
+  "/exams",
+  "/exam-analytics",
+  "/notifications",
+  "/settings",
+  "/profile",
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(STATIC_ASSETS).catch(() => undefined))
+      .then((cache) =>
+        Promise.allSettled([
+          ...STATIC_ASSETS.map((url) => cache.add(url)),
+          ...APP_SHELL_ROUTES.map((url) => cache.add(url)),
+        ])
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -21,7 +43,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_NAME)
+            .filter((key) => key !== CACHE_NAME && key !== RSC_CACHE_NAME)
             .map((key) => caches.delete(key))
         )
       )
@@ -46,7 +68,7 @@ const OFFLINE_HTML = `<!doctype html>
 <body>
   <div class="card">
     <h1>You are offline</h1>
-    <p>STUDY HUB requires an internet connection to load live academic records and sync with the database.</p>
+    <p>Open STUDY HUB once while online so this device can keep the study timer and saved sessions locally until you reconnect.</p>
     <button onclick="window.location.reload()">Try Again</button>
   </div>
 </body>
@@ -59,35 +81,80 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache Next.js RSC payloads, HMR, or API requests
+  // Never intercept HMR or API requests (handled by client offline sync bridge)
   if (
     url.pathname.startsWith("/api/") ||
-    url.pathname.startsWith("/_next/webpack-hmr") ||
-    url.searchParams.has("_rsc") ||
-    request.headers.get("rsc") ||
-    request.headers.get("next-router-state-tree")
+    url.pathname.startsWith("/_next/webpack-hmr")
   ) {
     return;
   }
 
-  // Always go to the network for page navigations so hydration never uses stale HTML
-  if (request.mode === "navigate") {
+  // Handle Next.js App Router RSC requests with a dedicated non-HTML cache
+  if (
+    url.searchParams.has("_rsc") ||
+    request.headers.get("rsc") ||
+    request.headers.get("next-router-state-tree")
+  ) {
     event.respondWith(
-      fetch(request).catch(
-        () =>
-          new Response(OFFLINE_HTML, {
-            status: 503,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          })
-      )
+      fetch(request)
+        .then((response) => {
+          const contentType = response.headers.get("content-type") || "";
+          if (response && response.ok && !contentType.includes("text/html")) {
+            const copyForExact = response.clone();
+            const copyForPath = response.clone();
+            caches.open(RSC_CACHE_NAME).then((cache) => {
+              cache.put(request, copyForExact);
+              cache.put(url.pathname, copyForPath);
+            });
+          }
+          return response;
+        })
+        .catch(async () => {
+          const rscCache = await caches.open(RSC_CACHE_NAME);
+          const exact = await rscCache.match(request);
+          if (exact) return exact;
+          const byPath = await rscCache.match(url.pathname);
+          if (byPath) return byPath;
+          return new Response("", { status: 504 });
+        })
     );
     return;
   }
 
-  // Cache static hashed JS/CSS chunks and icons only
+  // Network-first navigations, with cached route or shell fallback offline
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const cached =
+            (await cache.match(request)) || (await cache.match(url.pathname));
+          if (cached) return cached;
+          const dashboardPage = await cache.match("/dashboard");
+          if (dashboardPage) return dashboardPage;
+          const timerPage = await cache.match("/timer");
+          if (timerPage) return timerPage;
+          return new Response(OFFLINE_HTML, {
+            status: 503,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        })
+    );
+    return;
+  }
+
+  // Cache static hashed JS/CSS chunks, manifest, and icons cache-first
   if (
     url.pathname.startsWith("/_next/static/") ||
-    url.pathname.startsWith("/icons/")
+    url.pathname.startsWith("/icons/") ||
+    url.pathname === "/manifest.webmanifest"
   ) {
     event.respondWith(
       caches.match(request).then((cached) => {

@@ -20,7 +20,28 @@ import {
   splitSessionByColomboDate,
   toColomboDateString,
 } from "@/lib/date/colombo";
-import { computeElapsedActiveSeconds } from "@/lib/timer/elapsed";
+import {
+  closeCurrentSegment,
+  collectSaveableSegments,
+  computeElapsedActiveSeconds,
+  createIdleTimerState,
+  normalizePersistedTimerState,
+} from "@/lib/timer/elapsed";
+import {
+  applyOptimisticStudySessionToCaches,
+  flushOfflineMutationQueue,
+  getOfflineProfileScopeId,
+  installOfflineFetchInterceptor,
+  OFFLINE_DIRECT_HEADER,
+  readCachedApiResponse,
+  readOfflineMutationQueue,
+} from "@/lib/offline/api-bridge";
+import {
+  cacheAuthState,
+  flushQueuedStudySessions,
+  readPendingStudySessions,
+  saveStudySessionsWithOfflineFallback,
+} from "@/lib/offline/sync";
 import { LocalStudyHubRepository } from "@/lib/db/local-store";
 
 async function createSampleProfile(
@@ -74,9 +95,9 @@ describe("Asia/Colombo Date & Live Countdown Calculations", () => {
 describe("Timer Active Duration & Pause Exclusion", () => {
   it("excludes paused duration accurately and supports refresh recovery", () => {
     const start = 1_700_000_000_000;
-    const state = {
+    const state = createIdleTimerState({
       clientSessionId: "sess-1",
-      status: "running" as const,
+      status: "running",
       startedAtMs: start,
       pausedAtMs: null,
       accumulatedPausedMs: 120_000,
@@ -84,12 +105,55 @@ describe("Timer Active Duration & Pause Exclusion", () => {
       subjectId: "s1",
       chapterId: "",
       taskId: "",
-      category: "theory" as const,
+      category: "theory",
       notes: "",
-    };
+      segmentStartedAtMs: start,
+    });
     const res = computeElapsedActiveSeconds(state, start + 600_000);
     expect(res.activeSeconds).toBe(480);
     expect(res.pausedSeconds).toBe(120);
+  });
+
+  it("splits laps with independent category and chapter while excluding pause time", () => {
+    const start = 1_700_000_000_000;
+    const running = createIdleTimerState({
+      clientSessionId: "sess-laps",
+      status: "running",
+      startedAtMs: start,
+      pausedAtMs: null,
+      accumulatedPausedMs: 0,
+      termId: "t1",
+      subjectId: "s1",
+      chapterId: "ch-1",
+      category: "theory",
+      segmentStartedAtMs: start,
+      segmentAccumulatedPausedMs: 0,
+    });
+
+    const afterFirst = closeCurrentSegment(running, start + 180_000);
+    expect(afterFirst.closed?.activeDurationSeconds).toBe(180);
+    expect(afterFirst.closed?.category).toBe("theory");
+    expect(afterFirst.closed?.chapterId).toBe("ch-1");
+
+    const nextLap = {
+      ...afterFirst.state,
+      category: "mcq" as const,
+      chapterId: "ch-2",
+    };
+    const paused = {
+      ...nextLap,
+      status: "paused" as const,
+      pausedAtMs: start + 240_000,
+      accumulatedPausedMs: 0,
+      segmentAccumulatedPausedMs: 0,
+    };
+    const segments = collectSaveableSegments(paused, start + 300_000);
+    expect(segments).toHaveLength(2);
+    expect(segments[0].category).toBe("theory");
+    expect(segments[1].category).toBe("mcq");
+    expect(segments[1].chapterId).toBe("ch-2");
+    expect(segments[1].activeDurationSeconds).toBe(60);
+    expect(segments[1].pausedDurationSeconds).toBe(60);
   });
 });
 
@@ -730,5 +794,484 @@ describe("Task Start Dates, Auto-Activation & Chapter Completion Sync", () => {
     expect(tasks.find((t) => t.id === linked.id)!.completedAt).toBe(
       linkedAfter.completedAt
     );
+  });
+});
+
+function installMockBrowserEnvironment(initialOnline: boolean) {
+  const store = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return store.size;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+  };
+
+  let online = initialOnline;
+  const dispatchedEvents: string[] = [];
+
+  const mockWindow: {
+    location: { origin: string };
+    localStorage: typeof mockLocalStorage;
+    dispatchEvent: (evt: Event) => boolean;
+    fetch: typeof window.fetch;
+  } = {
+    location: { origin: "https://studyhub.test" },
+    localStorage: mockLocalStorage,
+    dispatchEvent(evt: Event) {
+      dispatchedEvents.push(evt.type);
+      return true;
+    },
+    fetch: (async () => new Response("{}", { status: 500 })) as typeof window.fetch,
+  };
+
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: mockWindow,
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      get onLine() {
+        return online;
+      },
+    },
+  });
+
+  return {
+    mockWindow,
+    dispatchedEvents,
+    setOnline(next: boolean) {
+      online = next;
+    },
+  };
+}
+
+describe("Offline Full-App Bridge & Stopwatch Lap Persistence", () => {
+  afterAll(() => {
+    delete (globalThis as Record<string, unknown>).window;
+    delete (globalThis as Record<string, unknown>).navigator;
+  });
+
+  it("records multi-lap segments with category/chapter switches while excluding pause gaps", () => {
+    const t0 = 1_700_000_000_000;
+    const base = createIdleTimerState({
+      clientSessionId: "sess-lap-1",
+      status: "running",
+      termId: "term-1",
+      subjectId: "subj-physics",
+      chapterId: "ch-mechanics",
+      category: "theory",
+      startedAtMs: t0,
+      segmentStartedAtMs: t0,
+      lapDraftCategory: "theory",
+      lapDraftChapterId: "ch-mechanics",
+    });
+
+    // Normalize persisted state after simulated offline reload
+    const restored = normalizePersistedTimerState(JSON.parse(JSON.stringify(base)));
+    expect(restored).not.toBeNull();
+
+    // Pause for 2 minutes after 5 minutes of active study on Lap 1
+    const pausedAt = t0 + 300_000;
+    const resumedAt = pausedAt + 120_000;
+    const pausedState = {
+      ...restored!,
+      status: "paused" as const,
+      pausedAtMs: pausedAt,
+    };
+    expect(computeElapsedActiveSeconds(pausedState, resumedAt)).toEqual({
+      activeSeconds: 300,
+      pausedSeconds: 120,
+    });
+
+    // Continue onto Lap 2: switches category -> mcq and chapter -> ch-waves
+    const lapSwitchAt = resumedAt;
+    const closed1 = closeCurrentSegment(pausedState, lapSwitchAt);
+    expect(closed1.closed?.activeDurationSeconds).toBe(300);
+    expect(closed1.closed?.pausedDurationSeconds).toBe(120);
+    expect(closed1.closed?.category).toBe("theory");
+    expect(closed1.closed?.chapterId).toBe("ch-mechanics");
+
+    const lap2Running = {
+      ...closed1.state,
+      status: "running" as const,
+      pausedAtMs: null,
+      category: "mcq" as const,
+      chapterId: "ch-waves",
+      lapDraftOpen: false,
+      lapDraftCategory: "mcq" as const,
+      lapDraftChapterId: "ch-waves",
+    };
+
+    const stopAt = lapSwitchAt + 180_000;
+    const segments = collectSaveableSegments(lap2Running, stopAt);
+    expect(segments).toHaveLength(2);
+    expect(segments[0]).toMatchObject({
+      category: "theory",
+      chapterId: "ch-mechanics",
+      activeDurationSeconds: 300,
+      pausedDurationSeconds: 120,
+    });
+    expect(segments[1]).toMatchObject({
+      category: "mcq",
+      chapterId: "ch-waves",
+      activeDurationSeconds: 180,
+      pausedDurationSeconds: 0,
+    });
+  });
+
+  it("queues study sessions offline, updates local caches optimistically, and flushes cleanly without duplication", async () => {
+    const env = installMockBrowserEnvironment(false);
+    cacheAuthState({
+      pinEnabled: false,
+      authorized: true,
+      authenticated: true,
+      profile: {
+        id: "prof-1",
+        email: "a@b.com",
+        fullName: "Offline Tester",
+        address: "Colombo",
+        phoneNo: "0770000000",
+        zipCode: "00100",
+        school: "Royal College",
+        gender: "Male",
+        dateOfBirth: "2008-01-01",
+        nic: "200800100001",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const postedIds: string[] = [];
+    const sawDirectHeader: string[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (
+      _url: RequestInfo | URL,
+      init?: RequestInit
+    ) => {
+      const headers = new Headers(init?.headers);
+      sawDirectHeader.push(headers.get(OFFLINE_DIRECT_HEADER) ?? "");
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        clientSessionId: string;
+      };
+      postedIds.push(body.clientSessionId);
+      return new Response(JSON.stringify({ id: "server-ss-1", ...body }), {
+        status: 201,
+      });
+    };
+    env.mockWindow.fetch = globalThis.fetch;
+
+    const status = await saveStudySessionsWithOfflineFallback([
+      {
+        clientSessionId: "offline-lap-1",
+        termId: "term-1",
+        subjectId: "subj-1",
+        chapterId: null,
+        taskId: null,
+        category: "mcq",
+        source: "timer",
+        startedAt: "2026-12-30T04:00:00.000Z",
+        endedAt: "2026-12-30T04:15:00.000Z",
+        activeDurationSeconds: 900,
+        pausedDurationSeconds: 0,
+        notes: "Offline test",
+      },
+    ]);
+
+    expect(status).toBe("queued");
+    expect(readPendingStudySessions()).toHaveLength(1);
+    expect(postedIds).toHaveLength(0);
+
+    // Reconnect and flush
+    env.setOnline(true);
+    const flush1 = await flushQueuedStudySessions();
+    expect(flush1).toEqual({ flushed: 1, remaining: 0 });
+    expect(postedIds).toEqual(["offline-lap-1"]);
+    expect(sawDirectHeader).toEqual(["1"]);
+    expect(readPendingStudySessions()).toHaveLength(0);
+
+    // Subsequent flush is a no-op
+    const flush2 = await flushQueuedStudySessions();
+    expect(flush2).toEqual({ flushed: 0, remaining: 0 });
+    expect(postedIds).toHaveLength(1);
+  });
+
+  it("caches GET reads, applies offline optimistic mutations across modules, and replays temp IDs in FIFO order on reconnect", async () => {
+    const env = installMockBrowserEnvironment(true);
+    cacheAuthState({
+      pinEnabled: false,
+      authorized: true,
+      authenticated: true,
+      profile: {
+        id: "prof-offline-full",
+        email: "student@studyhub.test",
+        fullName: "Full Offline User",
+        address: "Colombo",
+        phoneNo: "0771112222",
+        zipCode: "00100",
+        school: "Ananda College",
+        gender: "Male",
+        dateOfBirth: "2008-05-05",
+        nic: "200805500001",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const syncedCalls: Array<{
+      method: string;
+      url: string;
+      body: Record<string, unknown> | null;
+      direct: string | null;
+    }> = [];
+
+    const initialAcademics = {
+      subjects: [
+        {
+          id: "subj-phy",
+          slug: "physics",
+          name: "Physics",
+          colorHex: "#3b82f6",
+          sortOrder: 1,
+        },
+      ],
+      terms: [
+        {
+          id: "term-1",
+          academicYearId: "ay-1",
+          termNumber: 1,
+          name: "Term 1",
+          status: "not_started",
+          startDate: null,
+          completionDate: null,
+          targetStartDate: null,
+          targetEndDate: null,
+          activatedAt: null,
+        },
+      ],
+      termSubjects: [
+        { id: "ts-1", termId: "term-1", subjectId: "subj-phy" },
+      ],
+      practiceCategories: [],
+      chapterUnits: [],
+      chapters: [],
+      tasks: [],
+      studySessions: [],
+    };
+
+    const mockFetch = async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const url = String(input);
+      const method = (init?.method || "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (method === "GET" && url === "/api/academics") {
+        return new Response(JSON.stringify(initialAcademics), { status: 200 });
+      }
+      if (method === "GET" && url === "/api/tasks") {
+        return new Response(
+          JSON.stringify({
+            tasks: [],
+            terms: initialAcademics.terms,
+            subjects: initialAcademics.subjects,
+            termSubjects: initialAcademics.termSubjects,
+            chapters: [],
+            practiceCategories: [],
+          }),
+          { status: 200 }
+        );
+      }
+
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      syncedCalls.push({
+        method,
+        url,
+        body,
+        direct: headers.get(OFFLINE_DIRECT_HEADER),
+      });
+      if (method === "POST" && url === "/api/chapter-units") {
+        return new Response(
+          JSON.stringify({ id: "srv-unit-99", ...(body ?? {}) }),
+          { status: 201 }
+        );
+      }
+      if (method === "POST" && url === "/api/chapters") {
+        return new Response(
+          JSON.stringify({ id: "srv-chap-88", ...(body ?? {}) }),
+          { status: 201 }
+        );
+      }
+      if (method === "POST" && url === "/api/tasks") {
+        return new Response(
+          JSON.stringify({ id: "srv-task-77", ...(body ?? {}) }),
+          { status: 201 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, ...(body ?? {}) }), {
+        status: 200,
+      });
+    };
+
+    env.mockWindow.fetch = mockFetch as typeof window.fetch;
+    globalThis.fetch = env.mockWindow.fetch;
+    installOfflineFetchInterceptor({ forceReset: true });
+
+    // 1. Prime GET caches while online
+    const onlineAcad = await window.fetch("/api/academics");
+    expect(onlineAcad.ok).toBe(true);
+    const onlineTasks = await window.fetch("/api/tasks");
+    expect(onlineTasks.ok).toBe(true);
+
+    // 2. Go offline: perform chained mutations (Create Unit -> Create Chapter in that Unit -> Create Task in that Chapter -> Patch Daily Tracker)
+    env.setOnline(false);
+
+    const unitRes = await window.fetch("/api/chapter-units", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        termSubjectId: "ts-1",
+        sectionKey: "main",
+        name: "Mechanics",
+      }),
+    });
+    expect(unitRes.status).toBe(201);
+    const tempUnit = (await unitRes.json()) as { id: string; name: string };
+    expect(tempUnit.id).toBeTruthy();
+
+    const chapRes = await window.fetch("/api/chapters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        termSubjectId: "ts-1",
+        sectionKey: "main",
+        unitId: tempUnit.id,
+        name: "Kinematics",
+      }),
+    });
+    expect(chapRes.status).toBe(201);
+    const tempChap = (await chapRes.json()) as { id: string; unitId: string };
+    expect(tempChap.unitId).toBe(tempUnit.id);
+
+    const taskRes = await window.fetch("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        termId: "term-1",
+        subjectId: "subj-phy",
+        chapterId: tempChap.id,
+        title: "Solve past papers",
+        priority: "high",
+      }),
+    });
+    expect(taskRes.status).toBe(201);
+    const tempTask = (await taskRes.json()) as { id: string; chapterId: string };
+
+    const dailyRes = await window.fetch("/api/daily-tracker", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "activity",
+        date: "2026-12-30",
+        activityKey: "subah",
+        completed: true,
+      }),
+    });
+    expect(dailyRes.status).toBe(200);
+
+    // Offline GET reads reflect all newly added data immediately (even after simulated reload)
+    const offlineAcadRes = await window.fetch("/api/academics");
+    const offlineAcadJson = (await offlineAcadRes.json()) as typeof initialAcademics & {
+      chapterUnits: Array<{ id: string; name: string }>;
+      chapters: Array<{ id: string; name: string }>;
+      tasks: Array<{ id: string; title: string }>;
+    };
+    expect(offlineAcadJson.chapterUnits).toHaveLength(1);
+    expect(offlineAcadJson.chapters).toHaveLength(1);
+    expect(offlineAcadJson.tasks).toHaveLength(1);
+    expect(offlineAcadJson.terms[0].status).toBe("active");
+
+    const offlineDailyRes = await window.fetch(
+      "/api/daily-tracker?date=2026-12-30&weekAnchor=2026-12-30"
+    );
+    expect(offlineDailyRes.status).toBe(200);
+    const offlineDailyJson = (await offlineDailyRes.json()) as {
+      daily: { activities: Array<{ activityKey: string; completed: boolean }> };
+    };
+    expect(
+      offlineDailyJson.daily.activities.find((a) => a.activityKey === "subah")
+        ?.completed
+    ).toBe(true);
+
+    // Also verify offline optimistic study session updates cached academics
+    applyOptimisticStudySessionToCaches(
+      {
+        clientSessionId: "css-1",
+        termId: "term-1",
+        subjectId: "subj-phy",
+        chapterId: tempChap.id,
+        category: "mcq",
+        source: "timer",
+        startedAt: "2026-12-30T05:00:00.000Z",
+        endedAt: "2026-12-30T05:30:00.000Z",
+        activeDurationSeconds: 1800,
+      },
+      undefined,
+      getOfflineProfileScopeId()
+    );
+    expect(
+      readCachedApiResponse<{ studySessions: unknown[] }>("/api/academics")
+        ?.studySessions
+    ).toHaveLength(1);
+
+    // Synthesized offline analytics uses the offline session immediately
+    const offlineAnalyticsRes = await window.fetch(
+      "/api/analytics?mode=daily&anchor=2026-12-30"
+    );
+    expect(offlineAnalyticsRes.status).toBe(200);
+    const offlineAnalytics = (await offlineAnalyticsRes.json()) as {
+      current: { totalHours: number };
+    };
+    expect(offlineAnalytics.current.totalHours).toBe(0.5);
+
+    expect(readOfflineMutationQueue()).toHaveLength(4);
+    expect(syncedCalls).toHaveLength(0);
+
+    // 3. Reconnect: FIFO replay substitutes server-assigned IDs into dependent mutations!
+    env.setOnline(true);
+    const flushRes = await flushOfflineMutationQueue();
+    expect(flushRes).toEqual({
+      flushed: 4,
+      remaining: 0,
+      authRequired: false,
+    });
+    expect(readOfflineMutationQueue()).toHaveLength(0);
+    expect(syncedCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST /api/chapter-units",
+      "POST /api/chapters",
+      "POST /api/tasks",
+      "PATCH /api/daily-tracker",
+    ]);
+    // Chapter received real unitId from Unit POST response; Task received real chapterId from Chapter POST response
+    expect(syncedCalls[1].body?.unitId).toBe("srv-unit-99");
+    expect(syncedCalls[2].body?.chapterId).toBe("srv-chap-88");
+    expect(tempTask.id).toBeTruthy();
+    expect(syncedCalls.every((c) => c.direct === "1")).toBe(true);
   });
 });

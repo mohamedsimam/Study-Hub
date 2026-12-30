@@ -27,7 +27,24 @@ import {
   toColomboDateString,
 } from "@/lib/date/colombo";
 import { useTheme } from "@/components/shared/ThemeProvider";
+import {
+  flushOfflineMutationQueue,
+  getTotalOfflinePendingCount,
+  installOfflineFetchInterceptor,
+  OFFLINE_QUEUE_EVENT,
+  OFFLINE_SYNCED_EVENT,
+} from "@/lib/offline/api-bridge";
+import {
+  cacheAuthState,
+  clearCachedAuthState,
+  flushQueuedStudySessions,
+  readCachedAuthState,
+} from "@/lib/offline/sync";
 import type { UserProfile } from "@/types";
+
+if (typeof window !== "undefined") {
+  installOfflineFetchInterceptor();
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -109,11 +126,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [syncNotice, setSyncNotice] = useState("");
+
+  const syncOfflineData = useCallback(async () => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setPendingSyncCount(getTotalOfflinePendingCount());
+      return;
+    }
+    const [sessionsRes, mutationsRes] = await Promise.all([
+      flushQueuedStudySessions(),
+      flushOfflineMutationQueue(),
+    ]);
+    const remaining = getTotalOfflinePendingCount();
+    setPendingSyncCount(remaining);
+    const totalFlushed = sessionsRes.flushed + mutationsRes.flushed;
+    if (totalFlushed > 0) {
+      setSyncNotice(
+        `Synced ${totalFlushed} offline change${totalFlushed === 1 ? "" : "s"} to the database.`
+      );
+      window.setTimeout(() => setSyncNotice(""), 5000);
+    }
+  }, []);
 
   const refreshAuthStatus = useCallback(async () => {
     try {
       const res = await fetch("/api/auth/status", { cache: "no-store" });
       if (!res.ok) {
+        const cached = readCachedAuthState();
+        if (cached) {
+          setAuthState({
+            checked: true,
+            pinLocked: Boolean(cached.pinEnabled && !cached.authorized),
+            authenticated: Boolean(cached.authenticated && cached.profile),
+            profile: cached.profile ?? null,
+          });
+          return;
+        }
         setAuthState((prev) => ({
           ...prev,
           checked: true,
@@ -126,13 +175,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         authenticated?: boolean;
         profile?: UserProfile | null;
       };
-      setAuthState({
+      const next = {
         checked: true,
         pinLocked: Boolean(data.pinEnabled && !data.authorized),
         authenticated: Boolean(data.authenticated && data.profile),
         profile: data.profile ?? null,
+      };
+      setAuthState(next);
+      cacheAuthState({
+        pinEnabled: Boolean(data.pinEnabled),
+        authorized: Boolean(data.authorized),
+        authenticated: next.authenticated,
+        profile: next.profile,
       });
     } catch {
+      const cached = readCachedAuthState();
+      if (cached) {
+        setAuthState({
+          checked: true,
+          pinLocked: Boolean(cached.pinEnabled && !cached.authorized),
+          authenticated: Boolean(cached.authenticated && cached.profile),
+          profile: cached.profile ?? null,
+        });
+        return;
+      }
       setAuthState((prev) => ({ ...prev, checked: true }));
     }
   }, []);
@@ -176,11 +242,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         .catch(() => undefined);
     }
 
+    const initId = window.setTimeout(() => {
+      setPendingSyncCount(getTotalOfflinePendingCount());
+      void syncOfflineData();
+    }, 0);
+
+    const onOnline = () => {
+      void syncOfflineData();
+    };
+    const onFocus = () => {
+      if (getTotalOfflinePendingCount() > 0) {
+        void syncOfflineData();
+      }
+    };
+    const onQueueUpdate = () => {
+      setPendingSyncCount(getTotalOfflinePendingCount());
+    };
+
+    window.addEventListener("online", onOnline);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener(OFFLINE_QUEUE_EVENT, onQueueUpdate);
+    window.addEventListener(OFFLINE_SYNCED_EVENT, onQueueUpdate);
+
     return () => {
+      window.clearTimeout(initId);
       window.removeEventListener("beforeinstallprompt", onBeforeInstall);
       window.removeEventListener("appinstalled", onAppInstalled);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener(OFFLINE_QUEUE_EVENT, onQueueUpdate);
+      window.removeEventListener(OFFLINE_SYNCED_EVENT, onQueueUpdate);
     };
-  }, []);
+  }, [syncOfflineData]);
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -321,6 +414,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    clearCachedAuthState();
     setMoreOpenRoute(null);
     setAuthState((prev) => ({
       ...prev,
@@ -544,6 +638,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
             )}
 
+            {pendingSyncCount > 0 && isOnline && (
+              <button
+                type="button"
+                onClick={() => void syncOfflineData()}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
+              >
+                <span>Sync ({pendingSyncCount})</span>
+              </button>
+            )}
+
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium ${
                 isOnline
@@ -581,7 +685,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {!isOnline && (
           <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-800 dark:text-amber-300 text-center">
-            You are currently offline. Database updates require an active connection.
+            You are offline. Changes, tasks, daily records, and stopwatch
+            sessions are saved on this device
+            {pendingSyncCount > 0 ? ` (${pendingSyncCount} pending sync)` : ""}{" "}
+            and will sync automatically when you reconnect.
+          </div>
+        )}
+
+        {isOnline && syncNotice && (
+          <div className="bg-emerald-500/15 border-b border-emerald-500/30 px-4 py-2 text-xs text-emerald-800 dark:text-emerald-300 text-center">
+            {syncNotice}
           </div>
         )}
 
