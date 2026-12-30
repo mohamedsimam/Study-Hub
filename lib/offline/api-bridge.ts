@@ -5,6 +5,7 @@ import {
   buildTermSummaries,
   calculateExamPercentage,
   computeDateRangeAnalytics,
+  computeDetailedStudyAnalytics,
   computeExamAnalytics,
   computeWeeklyTrackerMetrics,
   getCurrentAndNextTimetableSlots,
@@ -818,10 +819,32 @@ function synthesizeAnalyticsResponse(
     }
   }
 
+  const dailyTargetHours = Number(
+    (
+      (settings?.settings?.dailyStudyTargetMinutes ??
+        DEFAULT_DAILY_STUDY_TARGET_MINUTES) / 60
+    ).toFixed(2)
+  );
+
+  const details = computeDetailedStudyAnalytics({
+    startDate,
+    endDate,
+    todayDate: today,
+    dailyTargetHours,
+    sessions: academics.studySessions,
+    manualDailyEntries: manualEntries,
+    subjects: academics.subjects,
+    terms: academics.terms,
+    chapters: academics.chapters,
+    studyByDate,
+  });
+
   const terms = buildTermSummaries({
     terms: academics.terms,
     subjects: academics.subjects,
     termSubjects: academics.termSubjects,
+    chapterUnits: academics.chapterUnits ?? [],
+    unitPaperEntries: academics.unitPaperEntries ?? [],
     chapters: academics.chapters,
     categories: academics.practiceCategories,
     tasks: academics.tasks,
@@ -832,16 +855,12 @@ function synthesizeAnalyticsResponse(
   return {
     mode,
     today,
-    dailyTargetHours: Number(
-      (
-        (settings?.settings?.dailyStudyTargetMinutes ??
-          DEFAULT_DAILY_STUDY_TARGET_MINUTES) / 60
-      ).toFixed(2)
-    ),
+    dailyTargetHours,
     current,
     previous,
     monthlySeries,
     terms,
+    details,
   };
 }
 

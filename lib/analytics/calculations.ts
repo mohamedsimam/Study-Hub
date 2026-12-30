@@ -1,6 +1,7 @@
 import {
   addDaysToDateString,
   COLOMBO_UTC_OFFSET_MS,
+  colomboMidnightToUtcMs,
   getColomboWeekdayMondayFirst,
   getWeekDatesMondayFirst,
   splitSessionByColomboDate,
@@ -648,6 +649,500 @@ export function computeDateRangeAnalytics(params: {
       theory: Number((catSec.theory / 3600).toFixed(2)),
     },
     dailySeries,
+  };
+}
+
+export interface StudyTimeBucketSummary {
+  key: string;
+  label: string;
+  rangeLabel: string;
+  hours: number;
+  sessionCount: number;
+}
+
+export interface SubjectStudyDetail {
+  slug: SubjectSlug;
+  name: string;
+  totalHours: number;
+  timerHours: number;
+  manualHours: number;
+  sessionCount: number;
+  sharePercent: number;
+  byCategory: Record<StudyCategory, number>;
+}
+
+export interface DetailedStudySessionLog {
+  id: string;
+  date: string;
+  startClock: string;
+  endClock: string;
+  subjectSlug: SubjectSlug;
+  subjectName: string;
+  termName: string;
+  chapterName: string;
+  category: StudyCategory;
+  source: "timer" | "manual";
+  activeMinutes: number;
+  pausedMinutes: number;
+  notes: string;
+}
+
+export interface DetailedStudyAnalyticsResult {
+  timerHours: number;
+  manualHours: number;
+  totalPausedMinutes: number;
+  rolling7DayAvgHours: number;
+  todayHours: number;
+  targetHitDaysCount: number;
+  zeroStudyDaysCount: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  averageSessionMinutes: number;
+  longestSessionMinutes: number;
+  usualStartTime: string | null;
+  earliestStartTime: string | null;
+  usualEndTime: string | null;
+  latestEndTime: string | null;
+  peakTimeWindow: string | null;
+  bestDay: { date: string; hours: number } | null;
+  timeOfDayBuckets: StudyTimeBucketSummary[];
+  subjectBreakdowns: SubjectStudyDetail[];
+  sessionLogs: DetailedStudySessionLog[];
+  dailyStatusSeries: Array<{
+    date: string;
+    label: string;
+    totalHours: number;
+    timerHours: number;
+    manualHours: number;
+    physics: number;
+    chemistry: number;
+    pureMaths: number;
+    appliedMaths: number;
+    combinedMaths: number;
+    sessionCount: number;
+    status: "target_met" | "partial" | "none";
+  }>;
+}
+
+function formatColomboHhMmFromMs(ms: number): string {
+  const shifted = new Date(ms + COLOMBO_UTC_OFFSET_MS);
+  const h = shifted.getUTCHours();
+  const m = shifted.getUTCMinutes();
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function getColomboMinuteOfDay(ms: number): number {
+  const shifted = new Date(ms + COLOMBO_UTC_OFFSET_MS);
+  return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+}
+
+const TIME_BUCKETS_DEF = [
+  { key: "early_morning", label: "Early Morning", rangeLabel: "04:00–08:00", startH: 4, endH: 8 },
+  { key: "morning", label: "Morning", rangeLabel: "08:00–12:00", startH: 8, endH: 12 },
+  { key: "afternoon", label: "Afternoon", rangeLabel: "12:00–16:00", startH: 12, endH: 16 },
+  { key: "evening", label: "Evening", rangeLabel: "16:00–20:00", startH: 16, endH: 20 },
+  { key: "night", label: "Night", rangeLabel: "20:00–00:00", startH: 20, endH: 24 },
+  { key: "late_night", label: "Late Night", rangeLabel: "00:00–04:00", startH: 0, endH: 4 },
+] as const;
+
+export function computeDetailedStudyAnalytics(params: {
+  startDate: string;
+  endDate: string;
+  todayDate: string;
+  dailyTargetHours: number;
+  sessions: StudySessionRecord[];
+  manualDailyEntries: Array<{
+    date: string;
+    subjectId: string;
+    category: StudyCategory;
+    durationMinutes: number;
+  }>;
+  subjects: SubjectRecord[];
+  terms: TermRecord[];
+  chapters: ChapterRecord[];
+  studyByDate: Map<string, DailyStudyBreakdown>;
+}): DetailedStudyAnalyticsResult {
+  const {
+    startDate,
+    endDate,
+    todayDate,
+    dailyTargetHours,
+    sessions,
+    manualDailyEntries,
+    subjects,
+    terms,
+    chapters,
+    studyByDate,
+  } = params;
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const termById = new Map(terms.map((t) => [t.id, t]));
+  const chapterById = new Map(chapters.map((c) => [c.id, c]));
+
+  // Ordered date range
+  const dates: string[] = [];
+  let cursor = startDate;
+  let guard = 0;
+  while (cursor <= endDate && guard < 1500) {
+    dates.push(cursor);
+    cursor = addDaysToDateString(cursor, 1);
+    guard += 1;
+  }
+
+  let totalTimerSec = 0;
+  let totalManualSec = 0;
+  let targetHitDaysCount = 0;
+  let zeroStudyDaysCount = 0;
+  let bestDay: { date: string; hours: number } | null = null;
+
+  const dailyStatusSeries = dates.map((date) => {
+    const d = studyByDate.get(date);
+    const totalHours = d ? Number((d.totalSeconds / 3600).toFixed(2)) : 0;
+    const timerHours = d ? Number((d.timerSeconds / 3600).toFixed(2)) : 0;
+    const manualHours = d ? Number((d.manualSeconds / 3600).toFixed(2)) : 0;
+
+    if (d) {
+      totalTimerSec += d.timerSeconds;
+      totalManualSec += d.manualSeconds;
+    }
+
+    let status: "target_met" | "partial" | "none" = "none";
+    if (totalHours > 0) {
+      if (dailyTargetHours > 0 && totalHours >= dailyTargetHours) {
+        status = "target_met";
+        targetHitDaysCount += 1;
+      } else {
+        status = "partial";
+      }
+      if (!bestDay || totalHours > bestDay.hours) {
+        bestDay = { date, hours: totalHours };
+      }
+    } else {
+      zeroStudyDaysCount += 1;
+    }
+
+    return {
+      date,
+      label: date.slice(5),
+      totalHours,
+      timerHours,
+      manualHours,
+      physics: d ? Number((d.bySubject.physics / 3600).toFixed(2)) : 0,
+      chemistry: d ? Number((d.bySubject.chemistry / 3600).toFixed(2)) : 0,
+      pureMaths: d
+        ? Number((d.bySubject["pure-mathematics"] / 3600).toFixed(2))
+        : 0,
+      appliedMaths: d
+        ? Number((d.bySubject["applied-mathematics"] / 3600).toFixed(2))
+        : 0,
+      combinedMaths: d
+        ? Number((d.bySubject["combined-mathematics"] / 3600).toFixed(2))
+        : 0,
+      sessionCount: d?.sessionCount ?? 0,
+      status,
+    };
+  });
+
+  // Streaks across all historical study days up to todayDate
+  let currentStreakDays = 0;
+  let streakCursor = todayDate;
+  for (let i = 0; i < 400; i += 1) {
+    const dayEntry = studyByDate.get(streakCursor);
+    if (dayEntry && dayEntry.totalSeconds > 0) {
+      currentStreakDays += 1;
+      streakCursor = addDaysToDateString(streakCursor, -1);
+    } else if (i === 0) {
+      // Allow checking from yesterday if user hasn't started studying yet today
+      streakCursor = addDaysToDateString(streakCursor, -1);
+    } else {
+      break;
+    }
+  }
+
+  let longestStreakDays = 0;
+  let run = 0;
+  const activeDatesSorted = Array.from(studyByDate.entries())
+    .filter(([, v]) => v.totalSeconds > 0)
+    .map(([d]) => d)
+    .sort();
+  let prevActive: string | null = null;
+  for (const d of activeDatesSorted) {
+    if (prevActive && addDaysToDateString(prevActive, 1) === d) {
+      run += 1;
+    } else {
+      run = 1;
+    }
+    if (run > longestStreakDays) longestStreakDays = run;
+    prevActive = d;
+  }
+
+  // Rolling 7-day average ending todayDate
+  let rolling7Sec = 0;
+  for (let i = 0; i < 7; i += 1) {
+    const d = addDaysToDateString(todayDate, -i);
+    rolling7Sec += studyByDate.get(d)?.totalSeconds ?? 0;
+  }
+  const rolling7DayAvgHours = Number((rolling7Sec / 3600 / 7).toFixed(2));
+  const todayHours = Number(
+    ((studyByDate.get(todayDate)?.totalSeconds ?? 0) / 3600).toFixed(2)
+  );
+
+  // Per-subject & per-category detailed stats inside [startDate..endDate]
+  const subjSlugsOrder: SubjectSlug[] = [
+    "physics",
+    "chemistry",
+    "combined-mathematics",
+    "pure-mathematics",
+    "applied-mathematics",
+  ];
+  const emptyCatSec = () => ({ mcq: 0, structure: 0, essay: 0, theory: 0 });
+  const statsBySlug = new Map<
+    SubjectSlug,
+    {
+      timerSec: number;
+      manualSec: number;
+      sessionCount: number;
+      catSec: Record<StudyCategory, number>;
+    }
+  >();
+  for (const slug of subjSlugsOrder) {
+    statsBySlug.set(slug, {
+      timerSec: 0,
+      manualSec: 0,
+      sessionCount: 0,
+      catSec: emptyCatSec(),
+    });
+  }
+
+  const addSubjStat = (
+    slug: SubjectSlug,
+    source: "timer" | "manual",
+    category: StudyCategory,
+    sec: number,
+    countSession: boolean
+  ) => {
+    const applyTo = (targetSlug: SubjectSlug) => {
+      const box = statsBySlug.get(targetSlug);
+      if (!box) return;
+      if (source === "timer") box.timerSec += sec;
+      else box.manualSec += sec;
+      box.catSec[category] += sec;
+      if (countSession) box.sessionCount += 1;
+    };
+    applyTo(slug);
+    if (slug === "pure-mathematics" || slug === "applied-mathematics") {
+      applyTo("combined-mathematics");
+    }
+  };
+
+  // Time-of-day buckets + session clock stats within [startDate..endDate]
+  const bucketSec = new Map<string, number>();
+  const bucketSessionIds = new Map<string, Set<string>>();
+  for (const b of TIME_BUCKETS_DEF) {
+    bucketSec.set(b.key, 0);
+    bucketSessionIds.set(b.key, new Set());
+  }
+
+  let totalPausedSec = 0;
+  let rangeSessionCount = 0;
+  let longestSessionSeconds = 0;
+  const startMinutesList: number[] = [];
+  const endMinutesList: number[] = [];
+  const sessionLogs: DetailedStudySessionLog[] = [];
+
+  for (const session of sessions) {
+    const startMs = new Date(session.startedAt).getTime();
+    const endMs = new Date(session.endedAt).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+
+    const slices = splitSessionByColomboDate(
+      startMs,
+      endMs,
+      session.activeDurationSeconds
+    );
+    const inRangeSlices = slices.filter(
+      (s) => s.date >= startDate && s.date <= endDate
+    );
+    if (inRangeSlices.length === 0) continue;
+
+    const subj = subjectById.get(session.subjectId);
+    const inRangeSeconds = inRangeSlices.reduce((sum, s) => sum + s.seconds, 0);
+
+    if (subj) {
+      addSubjStat(subj.slug, session.source, session.category, inRangeSeconds, true);
+    }
+
+    rangeSessionCount += 1;
+    totalPausedSec += session.pausedDurationSeconds ?? 0;
+    if (session.activeDurationSeconds > longestSessionSeconds) {
+      longestSessionSeconds = session.activeDurationSeconds;
+    }
+
+    startMinutesList.push(getColomboMinuteOfDay(startMs));
+    endMinutesList.push(getColomboMinuteOfDay(endMs));
+
+    // Allocate active duration across Colombo time-of-day windows
+    const spanMs = Math.max(1, endMs - startMs);
+    for (const sSlice of inRangeSlices) {
+      const sliceDateStartMs = colomboMidnightToUtcMs(sSlice.date);
+      for (const b of TIME_BUCKETS_DEF) {
+        const wStart = sliceDateStartMs + b.startH * 3600_000;
+        const wEnd = sliceDateStartMs + b.endH * 3600_000;
+        const overlap = Math.max(
+          0,
+          Math.min(endMs, wEnd) - Math.max(startMs, wStart)
+        );
+        if (overlap > 0) {
+          const allocSec = Math.round(
+            (overlap / spanMs) * session.activeDurationSeconds
+          );
+          bucketSec.set(b.key, (bucketSec.get(b.key) ?? 0) + allocSec);
+          bucketSessionIds.get(b.key)?.add(session.id);
+        }
+      }
+    }
+
+    sessionLogs.push({
+      id: session.id,
+      date: inRangeSlices[0].date,
+      startClock: formatColomboHhMmFromMs(startMs),
+      endClock: formatColomboHhMmFromMs(endMs),
+      subjectSlug: subj?.slug ?? "physics",
+      subjectName: subj?.name ?? "Subject",
+      termName: termById.get(session.termId)?.name ?? "Term",
+      chapterName: session.chapterId
+        ? (chapterById.get(session.chapterId)?.name ?? "General")
+        : "General",
+      category: session.category,
+      source: session.source,
+      activeMinutes: Math.round(session.activeDurationSeconds / 60),
+      pausedMinutes: Math.round((session.pausedDurationSeconds ?? 0) / 60),
+      notes: session.notes ?? "",
+    });
+  }
+
+  for (const manual of manualDailyEntries) {
+    if (
+      manual.durationMinutes <= 0 ||
+      manual.date < startDate ||
+      manual.date > endDate
+    ) {
+      continue;
+    }
+    const subj = subjectById.get(manual.subjectId);
+    if (subj) {
+      addSubjStat(
+        subj.slug,
+        "manual",
+        manual.category,
+        manual.durationMinutes * 60,
+        false
+      );
+    }
+  }
+
+  const grandStudySec = totalTimerSec + totalManualSec;
+  const subjectNameMap: Record<SubjectSlug, string> = {
+    physics: "Physics",
+    chemistry: "Chemistry",
+    "combined-mathematics": "Combined Mathematics (Overall)",
+    "pure-mathematics": "Pure Mathematics",
+    "applied-mathematics": "Applied Mathematics",
+  };
+
+  const subjectBreakdowns: SubjectStudyDetail[] = subjSlugsOrder.map((slug) => {
+    const box = statsBySlug.get(slug)!;
+    const totalSec = box.timerSec + box.manualSec;
+    return {
+      slug,
+      name: subjectNameMap[slug],
+      totalHours: Number((totalSec / 3600).toFixed(2)),
+      timerHours: Number((box.timerSec / 3600).toFixed(2)),
+      manualHours: Number((box.manualSec / 3600).toFixed(2)),
+      sessionCount: box.sessionCount,
+      sharePercent:
+        grandStudySec > 0 ? Math.round((totalSec / grandStudySec) * 100) : 0,
+      byCategory: {
+        mcq: Number((box.catSec.mcq / 3600).toFixed(2)),
+        structure: Number((box.catSec.structure / 3600).toFixed(2)),
+        essay: Number((box.catSec.essay / 3600).toFixed(2)),
+        theory: Number((box.catSec.theory / 3600).toFixed(2)),
+      },
+    };
+  });
+
+  const timeOfDayBuckets: StudyTimeBucketSummary[] = TIME_BUCKETS_DEF.map(
+    (b) => ({
+      key: b.key,
+      label: b.label,
+      rangeLabel: b.rangeLabel,
+      hours: Number(((bucketSec.get(b.key) ?? 0) / 3600).toFixed(2)),
+      sessionCount: bucketSessionIds.get(b.key)?.size ?? 0,
+    })
+  );
+
+  const sortedBuckets = [...timeOfDayBuckets]
+    .filter((b) => b.hours > 0)
+    .sort((a, b) => b.hours - a.hours);
+  const peakTimeWindow = sortedBuckets[0]
+    ? `${sortedBuckets[0].label} (${sortedBuckets[0].rangeLabel})`
+    : null;
+
+  const formatMinClock = (mins: number) => {
+    const n = ((Math.round(mins) % 1440) + 1440) % 1440;
+    return `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+  };
+
+  const sortedStarts = [...startMinutesList].sort((a, b) => a - b);
+  const sortedEnds = [...endMinutesList].sort((a, b) => a - b);
+  const totalSessionsActiveSec = sessionLogs.reduce(
+    (s, l) => s + l.activeMinutes * 60,
+    0
+  );
+
+  return {
+    timerHours: Number((totalTimerSec / 3600).toFixed(2)),
+    manualHours: Number((totalManualSec / 3600).toFixed(2)),
+    totalPausedMinutes: Math.round(totalPausedSec / 60),
+    rolling7DayAvgHours,
+    todayHours,
+    targetHitDaysCount,
+    zeroStudyDaysCount,
+    currentStreakDays,
+    longestStreakDays,
+    averageSessionMinutes:
+      rangeSessionCount > 0
+        ? Math.round(totalSessionsActiveSec / 60 / rangeSessionCount)
+        : 0,
+    longestSessionMinutes: Math.round(longestSessionSeconds / 60),
+    usualStartTime:
+      startMinutesList.length > 0
+        ? formatMinClock(
+            startMinutesList.reduce((a, b) => a + b, 0) /
+              startMinutesList.length
+          )
+        : null,
+    earliestStartTime:
+      sortedStarts.length > 0 ? formatMinClock(sortedStarts[0]) : null,
+    usualEndTime:
+      endMinutesList.length > 0
+        ? formatMinClock(
+            endMinutesList.reduce((a, b) => a + b, 0) / endMinutesList.length
+          )
+        : null,
+    latestEndTime:
+      sortedEnds.length > 0
+        ? formatMinClock(sortedEnds[sortedEnds.length - 1])
+        : null,
+    peakTimeWindow,
+    bestDay,
+    timeOfDayBuckets,
+    subjectBreakdowns,
+    sessionLogs: sessionLogs.sort(
+      (a, b) =>
+        b.date.localeCompare(a.date) || b.startClock.localeCompare(a.startClock)
+    ),
+    dailyStatusSeries,
   };
 }
 

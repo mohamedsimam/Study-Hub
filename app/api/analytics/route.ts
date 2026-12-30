@@ -3,6 +3,7 @@ import {
   aggregateStudyByDate,
   buildTermSummaries,
   computeDateRangeAnalytics,
+  computeDetailedStudyAnalytics,
 } from "@/lib/analytics/calculations";
 import {
   handleApiError,
@@ -149,10 +150,29 @@ export async function GET(req: Request) {
       }
     }
 
+    const dailyTargetHours = Number(
+      (settings.dailyStudyTargetMinutes / 60).toFixed(2)
+    );
+
+    const details = computeDetailedStudyAnalytics({
+      startDate,
+      endDate,
+      todayDate: today,
+      dailyTargetHours,
+      sessions: workspace.studySessions,
+      manualDailyEntries: manualEntries,
+      subjects: workspace.subjects,
+      terms: workspace.terms,
+      chapters: workspace.chapters,
+      studyByDate,
+    });
+
     const terms = buildTermSummaries({
       terms: workspace.terms,
       subjects: workspace.subjects,
       termSubjects: workspace.termSubjects,
+      chapterUnits: workspace.chapterUnits,
+      unitPaperEntries: workspace.unitPaperEntries,
       chapters: workspace.chapters,
       categories: workspace.practiceCategories,
       tasks: workspace.tasks,
@@ -163,11 +183,12 @@ export async function GET(req: Request) {
     return NextResponse.json({
       mode,
       today,
-      dailyTargetHours: Number((settings.dailyStudyTargetMinutes / 60).toFixed(2)),
+      dailyTargetHours,
       current,
       previous,
       monthlySeries,
       terms,
+      details,
     });
   } catch (err) {
     return handleApiError(err);

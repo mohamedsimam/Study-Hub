@@ -8,6 +8,7 @@ import {
   calculateExamPercentage,
   calculateUnitsPaperProgress,
   computeDateRangeAnalytics,
+  computeDetailedStudyAnalytics,
   computeWeeklyTrackerMetrics,
   getCurrentAndNextTimetableSlots,
   isTaskOverdue,
@@ -1785,5 +1786,106 @@ describe("Unit Past Papers (20 Years) & Term Papers (3 Years) Progress Tracking"
     await repo.deleteChapterUnit(user.id, unit1.id);
     const wsAfterDelete = await repo.getAcademicWorkspace(user.id);
     expect(wsAfterDelete.unitPaperEntries).toHaveLength(0);
+  });
+
+  it("analyzes individual Pure & Applied Maths, Combined Maths overall, and study time-of-day windows accurately", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "analytics01");
+    const ws = await repo.getAcademicWorkspace(user.id);
+    const term1 = ws.terms.find((t) => t.termNumber === 1)!;
+    const physics = ws.subjects.find((s) => s.slug === "physics")!;
+    const pure = ws.subjects.find((s) => s.slug === "pure-mathematics")!;
+    const applied = ws.subjects.find((s) => s.slug === "applied-mathematics")!;
+
+    // Morning Colombo session (05:30–07:00 IST = 00:00–01:30 UTC) in Pure Maths + 10m pause
+    await repo.createStudySession(user.id, {
+      clientSessionId: "an-pure-1",
+      termId: term1.id,
+      subjectId: pure.id,
+      category: "theory",
+      source: "timer",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      endedAt: "2026-12-29T01:40:00.000Z",
+      activeDurationSeconds: 5400, // 1.5h
+      pausedDurationSeconds: 600, // 10m
+    });
+
+    // Afternoon Colombo session (14:00–15:00 IST = 08:30–09:30 UTC) in Applied Maths
+    await repo.createStudySession(user.id, {
+      clientSessionId: "an-applied-1",
+      termId: term1.id,
+      subjectId: applied.id,
+      category: "mcq",
+      source: "timer",
+      startedAt: "2026-12-30T08:30:00.000Z",
+      endedAt: "2026-12-30T09:30:00.000Z",
+      activeDurationSeconds: 3600, // 1.0h
+      pausedDurationSeconds: 0,
+    });
+
+    // Manual daily tracker entry for Physics on Dec 30: 30m essay
+    await repo.upsertDailyManualStudy(user.id, {
+      date: "2026-12-30",
+      subjectId: physics.id,
+      category: "essay",
+      durationMinutes: 30,
+    });
+
+    const sessions = await repo.listStudySessions(user.id);
+    const manualDailyEntries = [
+      {
+        date: "2026-12-30",
+        subjectId: physics.id,
+        category: "essay" as const,
+        durationMinutes: 30,
+      },
+    ];
+    const studyByDate = aggregateStudyByDate({
+      sessions,
+      manualDailyEntries,
+      subjects: ws.subjects,
+    });
+
+    const details = computeDetailedStudyAnalytics({
+      startDate: "2026-12-29",
+      endDate: "2026-12-30",
+      todayDate: "2026-12-30",
+      dailyTargetHours: 1.5,
+      sessions,
+      manualDailyEntries,
+      subjects: ws.subjects,
+      terms: ws.terms,
+      chapters: ws.chapters,
+      studyByDate,
+    });
+
+    expect(details.timerHours).toBe(2.5);
+    expect(details.manualHours).toBe(0.5);
+    expect(details.totalPausedMinutes).toBe(10);
+    expect(details.currentStreakDays).toBe(2);
+    expect(details.targetHitDaysCount).toBe(2); // 1.5h on Dec 29, 1.5h on Dec 30 >= 1.5h target
+
+    const bySlug = new Map(details.subjectBreakdowns.map((b) => [b.slug, b]));
+    expect(bySlug.get("pure-mathematics")?.totalHours).toBe(1.5);
+    expect(bySlug.get("pure-mathematics")?.byCategory.theory).toBe(1.5);
+    expect(bySlug.get("applied-mathematics")?.totalHours).toBe(1);
+    expect(bySlug.get("applied-mathematics")?.byCategory.mcq).toBe(1);
+    expect(bySlug.get("combined-mathematics")?.totalHours).toBe(2.5);
+    expect(bySlug.get("combined-mathematics")?.byCategory.theory).toBe(1.5);
+    expect(bySlug.get("combined-mathematics")?.byCategory.mcq).toBe(1);
+    expect(bySlug.get("physics")?.manualHours).toBe(0.5);
+    expect(bySlug.get("physics")?.byCategory.essay).toBe(0.5);
+
+    const earlyBucket = details.timeOfDayBuckets.find(
+      (b) => b.key === "early_morning"
+    );
+    const afternoonBucket = details.timeOfDayBuckets.find(
+      (b) => b.key === "afternoon"
+    );
+    expect(earlyBucket?.hours).toBe(1.5);
+    expect(afternoonBucket?.hours).toBe(1);
+    expect(details.sessionLogs).toHaveLength(2);
+    expect(details.sessionLogs[0].startClock).toBe("14:00");
+    expect(details.sessionLogs[0].endClock).toBe("15:00");
   });
 });
