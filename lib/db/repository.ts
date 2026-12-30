@@ -81,6 +81,7 @@ export interface StudyHubRepository {
 
   // Subjects & Dashboard & Academic Workspace
   listSubjects(): Promise<SubjectRecord[]>;
+  listExamSubjects(): Promise<SubjectRecord[]>;
   getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot>;
   getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData>;
 

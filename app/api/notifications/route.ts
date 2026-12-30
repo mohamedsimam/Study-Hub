@@ -33,10 +33,11 @@ export async function GET() {
   try {
     const profileId = auth.profile.id;
     const repo = getRepository();
-    const [preferences, workspace, timetable, exams, subscriptions] =
+    const [preferences, workspace, examSubjects, timetable, exams, subscriptions] =
       await Promise.all([
         repo.getNotificationPreferences(profileId),
         repo.getAcademicWorkspace(profileId),
+        repo.listExamSubjects(),
         repo.listTimetable(profileId),
         repo.listExams(profileId),
         repo.listPushSubscriptions(profileId),
@@ -44,7 +45,7 @@ export async function GET() {
 
     const today = toColomboDateString();
     const inThreeDays = addDaysToDateString(today, 3);
-    const subjMap = new Map(workspace.subjects.map((s) => [s.id, s.name]));
+    const subjMap = new Map(examSubjects.map((s) => [s.id, s.name]));
     const reminders: GeneratedReminder[] = [];
 
     if (preferences.overdueTaskNotifications) {

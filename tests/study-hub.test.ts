@@ -1415,3 +1415,240 @@ describe("Sleep Auto-Calculation, Daily Saved State & Sleep Analytics (6h Target
     expect(summary.averageWakeTime).toBe("05:23");
   });
 });
+
+describe("Combined Maths Exam Option, Overall Study Analytics & Offline 3-4-7 Revision Flow", () => {
+  const mathsDataFile = path.join(
+    process.cwd(),
+    "data",
+    "study-hub-combined-test.json"
+  );
+
+  beforeEach(async () => {
+    process.env.STUDY_HUB_DATA_FILE = mathsDataFile;
+    await fs.rm(mathsDataFile, { force: true });
+  });
+
+  afterAll(async () => {
+    delete process.env.STUDY_HUB_DATA_FILE;
+    await fs.rm(mathsDataFile, { force: true });
+  });
+
+  it("keeps Pure/Applied Maths separate for entry while supporting Combined Maths exams and overall Study Analytics", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "cm01");
+
+    const workspace = await repo.getAcademicWorkspace(user.id);
+    expect(workspace.subjects.map((s) => s.slug)).toEqual([
+      "physics",
+      "chemistry",
+      "pure-mathematics",
+      "applied-mathematics",
+    ]);
+
+    const examSubjects = await repo.listExamSubjects();
+    expect(examSubjects.map((s) => s.slug)).toContain("combined-mathematics");
+    const combinedSubj = examSubjects.find(
+      (s) => s.slug === "combined-mathematics"
+    )!;
+    const pureSubj = workspace.subjects.find(
+      (s) => s.slug === "pure-mathematics"
+    )!;
+    const appliedSubj = workspace.subjects.find(
+      (s) => s.slug === "applied-mathematics"
+    )!;
+    const term1 = workspace.terms.find((t) => t.termNumber === 1)!;
+
+    // Create Term Exam under Combined Mathematics
+    const termExam = await repo.createExam(user.id, {
+      name: "Term 1 Evaluation - Combined Maths",
+      examDate: "2026-12-30",
+      termId: term1.id,
+      subjectId: combinedSubj.id,
+      marksObtained: 84,
+      totalMarks: 100,
+    });
+    expect(termExam.subjectId).toBe(combinedSubj.id);
+    expect(termExam.percentage).toBe(84);
+
+    // Dashboard resolves Combined Maths upcoming exam name accurately
+    const snap = await repo.getDashboardSnapshot(user.id);
+    const listedExam = snap.upcomingExams.find((e) => e.id === termExam.id);
+    expect(listedExam?.subjectSlug).toBe("combined-mathematics");
+    expect(listedExam?.subjectName).toBe("Combined Mathematics");
+
+    // Record Pure & Applied study separately, verify Combined Maths overall equals Pure + Applied
+    await repo.createStudySession(user.id, {
+      clientSessionId: "cm-pure-1",
+      termId: term1.id,
+      subjectId: pureSubj.id,
+      category: "theory",
+      source: "timer",
+      startedAt: "2026-12-30T01:00:00.000Z",
+      endedAt: "2026-12-30T02:30:00.000Z",
+      activeDurationSeconds: 5400, // 1.5h
+    });
+    await repo.createStudySession(user.id, {
+      clientSessionId: "cm-applied-1",
+      termId: term1.id,
+      subjectId: appliedSubj.id,
+      category: "mcq",
+      source: "timer",
+      startedAt: "2026-12-30T03:00:00.000Z",
+      endedAt: "2026-12-30T04:00:00.000Z",
+      activeDurationSeconds: 3600, // 1.0h
+    });
+
+    const sessions = await repo.listStudySessions(user.id);
+    const byDate = aggregateStudyByDate({
+      sessions,
+      manualDailyEntries: [],
+      subjects: workspace.subjects,
+    });
+    const range = computeDateRangeAnalytics({
+      startDate: "2026-12-30",
+      endDate: "2026-12-30",
+      studyByDate: byDate,
+    });
+    expect(range.bySubject["pure-mathematics"]).toBe(1.5);
+    expect(range.bySubject["applied-mathematics"]).toBe(1);
+    expect(range.bySubject["combined-mathematics"]).toBe(2.5);
+  });
+
+  it("advances 3-4-7 revision stages (Day +3 -> Day +4 -> Day +7 -> Closed) offline too", async () => {
+    const env = installMockBrowserEnvironment(true);
+    cacheAuthState({
+      pinEnabled: false,
+      authorized: true,
+      authenticated: true,
+      profile: {
+        id: "prof-347-offline",
+        email: "rev@studyhub.test",
+        fullName: "Revision Tester",
+        address: "Colombo",
+        phoneNo: "0771112233",
+        zipCode: "00100",
+        school: "Royal College",
+        gender: "Male",
+        dateOfBirth: "2008-01-01",
+        nic: "200800100009",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const seededTasks = {
+      tasks: [
+        {
+          id: "rev-stage-1",
+          termId: "t1",
+          subjectId: "s1",
+          chapterId: "ch-1",
+          practiceCategoryId: null,
+          revisionChapterId: "ch-1",
+          revisionStage: 1,
+          title: "3-4-7 Revision #1 (Day +3): Waves",
+          description: "Stage 1",
+          priority: "high",
+          startDate: null,
+          dueDate: toColomboDateString(),
+          status: "not_started",
+          completedAt: null,
+          createdAt: "2026-12-27T00:00:00.000Z",
+          updatedAt: "2026-12-27T00:00:00.000Z",
+        },
+      ],
+      terms: [
+        {
+          id: "t1",
+          academicYearId: "ay1",
+          termNumber: 1,
+          name: "Term 1",
+          status: "active",
+          startDate: "2026-12-01",
+          completionDate: null,
+          targetStartDate: null,
+          targetEndDate: null,
+          activatedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      subjects: [
+        {
+          id: "s1",
+          slug: "physics",
+          name: "Physics",
+          colorHex: "#3b82f6",
+          sortOrder: 1,
+        },
+      ],
+      termSubjects: [{ id: "ts1", termId: "t1", subjectId: "s1" }],
+      chapters: [
+        {
+          id: "ch-1",
+          termSubjectId: "ts1",
+          sectionKey: "main",
+          unitId: null,
+          parentChapterId: null,
+          name: "Waves",
+          learningStatus: "completed",
+          completedDate: "2026-12-27",
+          notes: "",
+          targetDate: null,
+          sortOrder: 1,
+          categoryCompletions: {},
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-27T00:00:00.000Z",
+        },
+      ],
+      practiceCategories: [],
+    };
+
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      if (String(input) === "/api/tasks") {
+        return new Response(JSON.stringify(seededTasks), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    env.mockWindow.fetch = mockFetch as typeof window.fetch;
+    globalThis.fetch = env.mockWindow.fetch;
+    installOfflineFetchInterceptor({ forceReset: true });
+
+    await window.fetch("/api/tasks");
+    env.setOnline(false);
+
+    // Complete Stage 1 offline -> Stage 1 moves to completed, Stage 2 (+4d) is created
+    await window.fetch("/api/tasks/rev-stage-1", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+
+    const after1 = (await (await window.fetch("/api/tasks")).json()) as typeof seededTasks;
+    expect(after1.tasks.find((t) => t.id === "rev-stage-1")?.status).toBe("completed");
+    const rev2 = after1.tasks.find((t) => t.revisionStage === 2);
+    expect(rev2).toBeDefined();
+    expect(rev2?.status).toBe("not_started");
+    expect(rev2?.dueDate).toBe(addDaysToDateString(toColomboDateString(), 4));
+
+    // Complete Stage 2 offline -> Stage 3 (+7d) is created
+    await window.fetch(`/api/tasks/${rev2!.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    const after2 = (await (await window.fetch("/api/tasks")).json()) as typeof seededTasks;
+    const rev3 = after2.tasks.find((t) => t.revisionStage === 3);
+    expect(rev3).toBeDefined();
+    expect(rev3?.dueDate).toBe(addDaysToDateString(toColomboDateString(), 7));
+
+    // Complete Stage 3 offline -> Cycle closed (no Stage 4)
+    await window.fetch(`/api/tasks/${rev3!.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    const after3 = (await (await window.fetch("/api/tasks")).json()) as typeof seededTasks;
+    expect(after3.tasks).toHaveLength(3);
+    expect(after3.tasks.every((t) => t.status === "completed")).toBe(true);
+  });
+});

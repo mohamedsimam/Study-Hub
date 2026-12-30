@@ -12,15 +12,16 @@ export async function GET() {
   try {
     const profileId = auth.profile.id;
     const repo = getRepository();
-    const [exams, workspace] = await Promise.all([
+    const [exams, workspace, examSubjects] = await Promise.all([
       repo.listExams(profileId),
       repo.getAcademicWorkspace(profileId),
+      repo.listExamSubjects(),
     ]);
-    const subjectStats = computeExamAnalytics(exams, workspace.subjects);
+    const subjectStats = computeExamAnalytics(exams, examSubjects);
     return NextResponse.json({
       exams,
       terms: workspace.terms,
-      subjects: workspace.subjects,
+      subjects: examSubjects,
       subjectStats,
     });
   } catch (err) {

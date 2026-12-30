@@ -44,6 +44,7 @@ interface AnalyticsApiResponse {
 export function StudyAnalyticsView() {
   const today = toColomboDateString();
   const [mode, setMode] = useState<AnalyticsMode>("weekly");
+  const [mathsView, setMathsView] = useState<"combined" | "split">("combined");
   const [anchor, setAnchor] = useState(today);
   const [customStart, setCustomStart] = useState(addDaysToDateString(today, -6));
   const [customEnd, setCustomEnd] = useState(today);
@@ -83,28 +84,46 @@ export function StudyAnalyticsView() {
   const previous = data?.previous;
 
   const subjectData = current
-    ? [
-        {
-          subject: "Physics",
-          hours: current.bySubject.physics,
-          fill: SUBJECTS.physics.hex,
-        },
-        {
-          subject: "Chemistry",
-          hours: current.bySubject.chemistry,
-          fill: SUBJECTS.chemistry.hex,
-        },
-        {
-          subject: "Pure Maths",
-          hours: current.bySubject["pure-mathematics"],
-          fill: SUBJECTS["pure-mathematics"].hex,
-        },
-        {
-          subject: "Applied Maths",
-          hours: current.bySubject["applied-mathematics"],
-          fill: SUBJECTS["applied-mathematics"].hex,
-        },
-      ]
+    ? mathsView === "combined"
+      ? [
+          {
+            subject: "Physics",
+            hours: current.bySubject.physics,
+            fill: SUBJECTS.physics.hex,
+          },
+          {
+            subject: "Chemistry",
+            hours: current.bySubject.chemistry,
+            fill: SUBJECTS.chemistry.hex,
+          },
+          {
+            subject: "Combined Maths",
+            hours: current.bySubject["combined-mathematics"],
+            fill: SUBJECTS["combined-mathematics"].hex,
+          },
+        ]
+      : [
+          {
+            subject: "Physics",
+            hours: current.bySubject.physics,
+            fill: SUBJECTS.physics.hex,
+          },
+          {
+            subject: "Chemistry",
+            hours: current.bySubject.chemistry,
+            fill: SUBJECTS.chemistry.hex,
+          },
+          {
+            subject: "Pure Maths",
+            hours: current.bySubject["pure-mathematics"],
+            fill: SUBJECTS["pure-mathematics"].hex,
+          },
+          {
+            subject: "Applied Maths",
+            hours: current.bySubject["applied-mathematics"],
+            fill: SUBJECTS["applied-mathematics"].hex,
+          },
+        ]
     : [];
 
   const categoryData = current
@@ -149,6 +168,30 @@ export function StudyAnalyticsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+            <button
+              type="button"
+              onClick={() => setMathsView("combined")}
+              className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                mathsView === "combined"
+                  ? "bg-indigo-600 text-white"
+                  : "text-[var(--text-secondary)]"
+              }`}
+            >
+              Combined Maths (Overall)
+            </button>
+            <button
+              type="button"
+              onClick={() => setMathsView("split")}
+              className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                mathsView === "split"
+                  ? "bg-violet-600 text-white"
+                  : "text-[var(--text-secondary)]"
+              }`}
+            >
+              Pure + Applied Split
+            </button>
+          </div>
           {mode === "custom" ? (
             <>
               <input
@@ -255,6 +298,50 @@ export function StudyAnalyticsView() {
             </Card>
           </div>
 
+          {/* Subject Overall Totals (Combined Mathematics combines Pure + Applied) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <Card>
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                <span>Physics</span>
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: SUBJECTS.physics.hex }}
+                />
+              </div>
+              <div className="mt-1.5 text-xl font-bold tabular-nums">
+                {current.bySubject.physics} hrs
+              </div>
+            </Card>
+            <Card>
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                <span>Chemistry</span>
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: SUBJECTS.chemistry.hex }}
+                />
+              </div>
+              <div className="mt-1.5 text-xl font-bold tabular-nums">
+                {current.bySubject.chemistry} hrs
+              </div>
+            </Card>
+            <Card>
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                <span>Combined Mathematics (Overall)</span>
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: SUBJECTS["combined-mathematics"].hex }}
+                />
+              </div>
+              <div className="mt-1.5 text-xl font-bold tabular-nums text-indigo-500">
+                {current.bySubject["combined-mathematics"]} hrs
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                Pure: {current.bySubject["pure-mathematics"]}h · Applied:{" "}
+                {current.bySubject["applied-mathematics"]}h
+              </div>
+            </Card>
+          </div>
+
           {/* Trend Charts */}
           {current.totalHours === 0 ? (
             <EmptyState
@@ -281,8 +368,29 @@ export function StudyAnalyticsView() {
                         <Legend />
                         <Bar dataKey="physics" name="Physics" stackId="a" fill={SUBJECTS.physics.hex} />
                         <Bar dataKey="chemistry" name="Chemistry" stackId="a" fill={SUBJECTS.chemistry.hex} />
-                        <Bar dataKey="pureMaths" name="Pure Maths" stackId="a" fill={SUBJECTS["pure-mathematics"].hex} />
-                        <Bar dataKey="appliedMaths" name="Applied Maths" stackId="a" fill={SUBJECTS["applied-mathematics"].hex} />
+                        {mathsView === "combined" ? (
+                          <Bar
+                            dataKey="combinedMaths"
+                            name="Combined Maths"
+                            stackId="a"
+                            fill={SUBJECTS["combined-mathematics"].hex}
+                          />
+                        ) : (
+                          <>
+                            <Bar
+                              dataKey="pureMaths"
+                              name="Pure Maths"
+                              stackId="a"
+                              fill={SUBJECTS["pure-mathematics"].hex}
+                            />
+                            <Bar
+                              dataKey="appliedMaths"
+                              name="Applied Maths"
+                              stackId="a"
+                              fill={SUBJECTS["applied-mathematics"].hex}
+                            />
+                          </>
+                        )}
                       </BarChart>
                     ) : (
                       <LineChart data={current.dailySeries}>
@@ -294,8 +402,32 @@ export function StudyAnalyticsView() {
                         <Line type="monotone" dataKey="totalHours" name="Total" stroke="var(--text-primary)" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="physics" name="Physics" stroke={SUBJECTS.physics.hex} strokeWidth={2} />
                         <Line type="monotone" dataKey="chemistry" name="Chemistry" stroke={SUBJECTS.chemistry.hex} strokeWidth={2} />
-                        <Line type="monotone" dataKey="pureMaths" name="Pure Maths" stroke={SUBJECTS["pure-mathematics"].hex} strokeWidth={2} />
-                        <Line type="monotone" dataKey="appliedMaths" name="Applied Maths" stroke={SUBJECTS["applied-mathematics"].hex} strokeWidth={2} />
+                        {mathsView === "combined" ? (
+                          <Line
+                            type="monotone"
+                            dataKey="combinedMaths"
+                            name="Combined Maths"
+                            stroke={SUBJECTS["combined-mathematics"].hex}
+                            strokeWidth={2}
+                          />
+                        ) : (
+                          <>
+                            <Line
+                              type="monotone"
+                              dataKey="pureMaths"
+                              name="Pure Maths"
+                              stroke={SUBJECTS["pure-mathematics"].hex}
+                              strokeWidth={2}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="appliedMaths"
+                              name="Applied Maths"
+                              stroke={SUBJECTS["applied-mathematics"].hex}
+                              strokeWidth={2}
+                            />
+                          </>
+                        )}
                       </LineChart>
                     )}
                   </ResponsiveContainer>

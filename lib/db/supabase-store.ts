@@ -15,6 +15,7 @@ import {
   getDefaultPracticeCategoriesForSubject,
   PRELOADED_TIMETABLE,
 } from "@/lib/constants/defaults";
+import { EXAM_SUBJECT_SLUGS } from "@/lib/constants/subjects";
 import {
   addDaysToDateString,
   DEFAULT_TIMEZONE,
@@ -101,7 +102,10 @@ function wrapSupabaseError(err: { code?: string; message: string }, context: str
   return new Error(err.message);
 }
 
-async function ensureSubjectsSeeded(): Promise<SubjectRecord[]> {
+async function ensureSubjectsSeeded(options?: {
+  includeCombinedMaths?: boolean;
+}): Promise<SubjectRecord[]> {
+  const includeCombinedMaths = Boolean(options?.includeCombinedMaths);
   const db = getSupabaseAdminClient();
   const { data: existingSubjects, error: subjErr } = await db
     .from("subjects")
@@ -112,9 +116,22 @@ async function ensureSubjectsSeeded(): Promise<SubjectRecord[]> {
     throw wrapSupabaseError(subjErr, "subjects");
   }
 
-  const existingSlugs = new Set((existingSubjects ?? []).map((s) => s.slug as string));
-  const missingDefaults = DEFAULT_SUBJECTS.filter((s) => !existingSlugs.has(s.slug));
+  const requiredDefs = includeCombinedMaths
+    ? [
+        ...DEFAULT_SUBJECTS,
+        {
+          slug: "combined-mathematics" as const,
+          name: "Combined Mathematics",
+          colorHex: "#6366f1",
+          sortOrder: 5,
+        },
+      ]
+    : DEFAULT_SUBJECTS;
 
+  const existingSlugs = new Set((existingSubjects ?? []).map((s) => s.slug as string));
+  const missingDefaults = requiredDefs.filter((s) => !existingSlugs.has(s.slug));
+
+  let rows = existingSubjects ?? [];
   if (missingDefaults.length > 0) {
     const { error: insErr } = await db.from("subjects").upsert(
       missingDefaults.map((s) => ({
@@ -132,14 +149,17 @@ async function ensureSubjectsSeeded(): Promise<SubjectRecord[]> {
       .select("*")
       .order("sort_order", { ascending: true });
     if (refetchErr) throw wrapSupabaseError(refetchErr, "subjects refetch");
-    return (refetched ?? [])
-      .map(mapSubject)
-      .filter((s) => s.slug !== "combined-mathematics");
+    rows = refetched ?? [];
   }
 
-  return existingSubjects
-    .map(mapSubject)
-    .filter((s) => s.slug !== "combined-mathematics");
+  const mapped = rows.map(mapSubject);
+  if (!includeCombinedMaths) {
+    return mapped.filter((s) => s.slug !== "combined-mathematics");
+  }
+  return mapped.sort(
+    (a, b) =>
+      EXAM_SUBJECT_SLUGS.indexOf(a.slug) - EXAM_SUBJECT_SLUGS.indexOf(b.slug)
+  );
 }
 
 const profileSeedPromises = new Map<string, Promise<void>>();
@@ -1151,6 +1171,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     return ensureSubjectsSeeded();
   }
 
+  async listExamSubjects(): Promise<SubjectRecord[]> {
+    return ensureSubjectsSeeded({ includeCombinedMaths: true });
+  }
+
   async signupProfile(input: CreateProfileInput): Promise<UserProfile> {
     const normalizedEmail = input.email.trim().toLowerCase();
     if (!normalizedEmail || !normalizedEmail.includes("@")) {
@@ -1367,7 +1391,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     });
 
     const termMap = new Map(termsRaw.map((t) => [t.id, t]));
-    const subjectMap = new Map(subjects.map((s) => [s.id, s]));
+    const allSubjects = await ensureSubjectsSeeded({ includeCombinedMaths: true });
+    const subjectMap = new Map(allSubjects.map((s) => [s.id, s]));
     const chapterMap = new Map(chapters.map((c) => [c.id, c]));
     const catMap = new Map(categories.map((c) => [c.id, c]));
 

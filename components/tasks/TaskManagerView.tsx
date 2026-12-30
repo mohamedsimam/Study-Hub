@@ -5,7 +5,9 @@ import {
   CheckCircle2,
   Circle,
   Edit3,
+  History,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   X,
@@ -21,7 +23,7 @@ import {
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
 import { isTaskOverdue } from "@/lib/analytics/calculations";
 import type { SubjectSlug } from "@/lib/constants/subjects";
-import { toColomboDateString } from "@/lib/date/colombo";
+import { formatColomboTime, toColomboDateString } from "@/lib/date/colombo";
 import type {
   ChapterRecord,
   PracticeCategoryRecord,
@@ -39,7 +41,7 @@ type TaskFilter =
   | "upcoming"
   | "pending"
   | "overdue"
-  | "completed";
+  | "history";
 
 interface TasksApiResponse {
   tasks: TaskRecord[];
@@ -59,6 +61,7 @@ export function TaskManagerView() {
   const [modalTask, setModalTask] = useState<Partial<TaskRecord> | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -80,8 +83,18 @@ export function TaskManagerView() {
     const id = setTimeout(() => {
       void load();
       const params = new URLSearchParams(window.location.search);
-      const f = params.get("filter") as TaskFilter | null;
-      if (f) setFilter(f);
+      const rawFilter = params.get("filter");
+      if (rawFilter === "completed" || rawFilter === "history") {
+        setFilter("history");
+      } else if (
+        rawFilter === "all" ||
+        rawFilter === "today" ||
+        rawFilter === "upcoming" ||
+        rawFilter === "pending" ||
+        rawFilter === "overdue"
+      ) {
+        setFilter(rawFilter);
+      }
       if (params.get("new") === "1") {
         window.history.replaceState({}, "", "/tasks");
         setModalTask({
@@ -97,47 +110,73 @@ export function TaskManagerView() {
     return () => clearTimeout(id);
   }, [load]);
 
+  useEffect(() => {
+    if (!notice) return undefined;
+    const id = window.setTimeout(() => setNotice(""), 4500);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
   const today = toColomboDateString();
   const termMap = new Map((data?.terms ?? []).map((t) => [t.id, t]));
   const subjectMap = new Map((data?.subjects ?? []).map((s) => [s.id, s]));
   const chapterMap = new Map((data?.chapters ?? []).map((c) => [c.id, c]));
 
-  const filteredTasks = (data?.tasks ?? []).filter((task) => {
-    const overdue = isTaskOverdue(task, today);
-    if (filter === "today" && task.dueDate !== today) return false;
-    if (
-      filter === "upcoming" &&
-      (!task.dueDate || task.dueDate <= today || task.status === "completed")
-    ) {
-      return false;
-    }
-    if (filter === "pending" && task.status === "completed") return false;
-    if (filter === "overdue" && !overdue) return false;
-    if (filter === "completed" && task.status !== "completed") return false;
+  const completedTasksCount = (data?.tasks ?? []).filter(
+    (t) => t.status === "completed"
+  ).length;
+  const activeTasksCount = (data?.tasks ?? []).length - completedTasksCount;
 
-    if (subjectFilter !== "all" && task.subjectId !== subjectFilter) {
-      return false;
-    }
-    if (termFilter !== "all" && task.termId !== termFilter) return false;
+  const filteredTasks = (data?.tasks ?? [])
+    .filter((task) => {
+      const overdue = isTaskOverdue(task, today);
+      if (filter === "history") {
+        if (task.status !== "completed") return false;
+      } else {
+        // Completed tasks move out of active Task Manager views completely into Task History
+        if (task.status === "completed") return false;
+        if (filter === "today" && task.dueDate !== today) return false;
+        if (
+          filter === "upcoming" &&
+          (!task.dueDate || task.dueDate <= today)
+        ) {
+          return false;
+        }
+        if (filter === "overdue" && !overdue) return false;
+      }
 
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      const chName = task.chapterId
-        ? chapterMap.get(task.chapterId)?.name ?? ""
-        : "";
-      const match =
-        task.title.toLowerCase().includes(q) ||
-        task.description.toLowerCase().includes(q) ||
-        chName.toLowerCase().includes(q);
-      if (!match) return false;
-    }
+      if (subjectFilter !== "all" && task.subjectId !== subjectFilter) {
+        return false;
+      }
+      if (termFilter !== "all" && task.termId !== termFilter) return false;
 
-    return true;
-  });
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        const chName = task.chapterId
+          ? chapterMap.get(task.chapterId)?.name ?? ""
+          : "";
+        const match =
+          task.title.toLowerCase().includes(q) ||
+          task.description.toLowerCase().includes(q) ||
+          chName.toLowerCase().includes(q);
+        if (!match) return false;
+      }
 
-  const handleToggleStatus = async (task: TaskRecord) => {
-    const nextStatus: TaskStatus =
-      task.status === "completed" ? "not_started" : "completed";
+      return true;
+    })
+    .sort((a, b) => {
+      if (filter === "history") {
+        return (b.completedAt ?? b.updatedAt).localeCompare(
+          a.completedAt ?? a.updatedAt
+        );
+      }
+      return 0;
+    });
+
+  const handleUpdateTaskStatus = async (
+    task: TaskRecord,
+    nextStatus: TaskStatus
+  ) => {
+    setError("");
     setData((prev) =>
       prev
         ? {
@@ -168,13 +207,34 @@ export function TaskManagerView() {
       await load();
       return;
     }
-    if (
-      nextStatus === "completed" &&
-      task.revisionChapterId &&
-      (task.revisionStage === 1 || task.revisionStage === 2)
-    ) {
+
+    if (nextStatus === "completed") {
+      if (task.revisionChapterId && task.revisionStage === 1) {
+        setNotice(
+          "3rd-day revision moved to Task History. 4th-day revision automatically added to your active tasks!"
+        );
+      } else if (task.revisionChapterId && task.revisionStage === 2) {
+        setNotice(
+          "4th-day revision moved to Task History. 7th-day final revision automatically added to your active tasks!"
+        );
+      } else if (task.revisionChapterId && task.revisionStage === 3) {
+        setNotice(
+          "7th-day revision completed & moved to Task History — 3-4-7 cycle is now fully closed!"
+        );
+      } else {
+        setNotice(`"${task.title}" moved to Task History.`);
+      }
+      await load();
+    } else if (task.status === "completed") {
+      setNotice(`"${task.title}" restored to active tasks.`);
       await load();
     }
+  };
+
+  const handleToggleStatus = async (task: TaskRecord) => {
+    const nextStatus: TaskStatus =
+      task.status === "completed" ? "not_started" : "completed";
+    await handleUpdateTaskStatus(task, nextStatus);
   };
 
   const handleDelete = async (id: string) => {
@@ -247,43 +307,67 @@ export function TaskManagerView() {
   );
 
   const filterTabs: Array<{ key: TaskFilter; label: string }> = [
-    { key: "all", label: "All Tasks" },
+    { key: "all", label: `Active Tasks (${activeTasksCount})` },
     { key: "today", label: "Today" },
     { key: "upcoming", label: "Upcoming" },
     { key: "pending", label: "Pending" },
     { key: "overdue", label: "Overdue" },
-    { key: "completed", label: "Completed" },
+    { key: "history", label: `Task History (${completedTasksCount})` },
   ];
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Task Manager"
-        subtitle="Term → Subject → Chapter → Task. Overdue tasks retain their original deadline until completed."
+        subtitle="Term → Subject → Chapter → Task. Completed tasks move to Task History; 3-4-7 revisions auto-advance through +3, +4, and +7 days."
         actions={
-          <button
-            onClick={() =>
-              setModalTask({
-                termId: data?.terms[0]?.id,
-                subjectId: data?.subjects[0]?.id,
-                title: "",
-                description: "",
-                priority: "medium",
-                status: "not_started",
-                dueDate: today,
-              })
-            }
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Add Task</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setFilter((prev) => (prev === "history" ? "all" : "history"))
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                filter === "history"
+                  ? "border-violet-500/40 bg-violet-600 text-white"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <History className="h-4 w-4" />
+              <span>
+                Task History ({completedTasksCount})
+              </span>
+            </button>
+            <button
+              onClick={() =>
+                setModalTask({
+                  termId: data?.terms[0]?.id,
+                  subjectId: data?.subjects[0]?.id,
+                  title: "",
+                  description: "",
+                  priority: "medium",
+                  status: "not_started",
+                  dueDate: today,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Add Task</span>
+            </button>
+          </div>
         }
       />
 
       {error && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs text-emerald-700 dark:text-emerald-300">
+          {notice}
         </div>
       )}
 
@@ -343,11 +427,19 @@ export function TaskManagerView() {
         </div>
       </Card>
 
-      {/* Task List */}
+      {/* Task List / Task History */}
       {filteredTasks.length === 0 ? (
         <EmptyState
-          title="No matching tasks"
-          description="Create a task linked to a Term, Subject, and Chapter to track deadlines and progress."
+          title={
+            filter === "history"
+              ? "No completed tasks in history yet"
+              : "No active tasks matching this filter"
+          }
+          description={
+            filter === "history"
+              ? "Completed tasks and finished 3-4-7 revision stages are archived here automatically."
+              : "Create a task linked to a Term, Subject, and Chapter, or open Task History to inspect completed tasks."
+          }
         />
       ) : (
         <div className="space-y-2.5">
@@ -356,6 +448,9 @@ export function TaskManagerView() {
             const subj = subjectMap.get(task.subjectId);
             const chap = task.chapterId ? chapterMap.get(task.chapterId) : null;
             const overdue = isTaskOverdue(task, today);
+            const completedAtLabel = task.completedAt
+              ? `${toColomboDateString(new Date(task.completedAt))} ${formatColomboTime(new Date(task.completedAt))}`
+              : null;
 
             return (
               <Card
@@ -366,8 +461,13 @@ export function TaskManagerView() {
               >
                 <div className="flex items-start gap-3">
                   <button
-                    onClick={() => handleToggleStatus(task)}
+                    onClick={() => void handleToggleStatus(task)}
                     aria-label={`Toggle ${task.title}`}
+                    title={
+                      task.status === "completed"
+                        ? "Restore to active tasks"
+                        : "Mark completed (moves to Task History)"
+                    }
                     className="mt-0.5 text-[var(--text-secondary)] hover:text-emerald-400"
                   >
                     {task.status === "completed" ? (
@@ -398,6 +498,10 @@ export function TaskManagerView() {
                       {task.revisionStage && (
                         <span className="inline-flex items-center rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
                           3-4-7 Rev #{task.revisionStage}
+                          {task.revisionStage === 3 &&
+                          task.status === "completed"
+                            ? " · Cycle Closed"
+                            : ""}
                         </span>
                       )}
                       <TaskStatusBadge
@@ -420,27 +524,43 @@ export function TaskManagerView() {
                           Due: {task.dueDate}
                         </span>
                       )}
+                      {completedAtLabel && (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                          Completed: {completedAtLabel}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 self-end sm:self-center">
-                  <select
-                    value={task.status}
-                    onChange={async (e) => {
-                      await fetch(`/api/tasks/${task.id}`, {
-                        method: "PATCH",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ status: e.target.value }),
-                      });
-                      await load();
-                    }}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs"
-                  >
-                    <option value="not_started">Not Started</option>
-                    <option value="in_progress">In Progress</option>
-                    <option value="completed">Completed</option>
-                  </select>
+                  {filter === "history" ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleUpdateTaskStatus(task, "not_started")
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Restore</span>
+                    </button>
+                  ) : (
+                    <select
+                      value={task.status}
+                      onChange={(e) =>
+                        void handleUpdateTaskStatus(
+                          task,
+                          e.target.value as TaskStatus
+                        )
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs"
+                    >
+                      <option value="not_started">Not Started</option>
+                      <option value="in_progress">In Progress</option>
+                      <option value="completed">Completed</option>
+                    </select>
+                  )}
                   <button
                     onClick={() => setModalTask(task)}
                     aria-label="Edit task"

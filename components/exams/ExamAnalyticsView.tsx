@@ -15,7 +15,7 @@ import {
 import { TrendingUp } from "lucide-react";
 import { Card, EmptyState, PageHeader } from "@/components/shared/UI";
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
-import { ACTIVE_SUBJECT_SLUGS, SUBJECTS, type SubjectSlug } from "@/lib/constants/subjects";
+import { EXAM_SUBJECT_SLUGS, SUBJECTS, type SubjectSlug } from "@/lib/constants/subjects";
 import type { SubjectExamStats } from "@/lib/analytics/calculations";
 import type { ExamRecord, SubjectRecord } from "@/types";
 
@@ -62,7 +62,7 @@ export function ExamAnalyticsView() {
     <div className="space-y-6">
       <PageHeader
         title="Exam Analytics"
-        subtitle="Dedicated performance dashboards for Physics, Chemistry, Pure Mathematics, and Applied Mathematics."
+        subtitle="Dedicated performance dashboards for Physics, Chemistry, Combined Mathematics, Pure Mathematics, and Applied Mathematics."
       />
 
       <div className="flex flex-wrap gap-2">
@@ -76,7 +76,7 @@ export function ExamAnalyticsView() {
         >
           Subject Comparison
         </button>
-        {ACTIVE_SUBJECT_SLUGS.map((slug) => {
+        {EXAM_SUBJECT_SLUGS.map((slug) => {
           const theme = SUBJECTS[slug];
           const active = selectedTab === slug;
           return (
@@ -109,7 +109,7 @@ export function ExamAnalyticsView() {
           />
         ) : (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
               {stats.map((s) => (
                 <Card key={s.subjectSlug}>
                   <div className="flex items-center justify-between">

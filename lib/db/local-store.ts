@@ -18,6 +18,7 @@ import {
   getDefaultPracticeCategoriesForSubject,
   PRELOADED_TIMETABLE,
 } from "@/lib/constants/defaults";
+import { EXAM_SUBJECT_SLUGS } from "@/lib/constants/subjects";
 import {
   addDaysToDateString,
   DEFAULT_TIMEZONE,
@@ -211,9 +212,7 @@ function seedProfileData(state: LocalDatabaseState, profileId: string): void {
       });
     }
   }
-  state.subjects = state.subjects
-    .filter((s) => s.slug !== "combined-mathematics")
-    .sort((a, b) => a.sortOrder - b.sortOrder);
+  state.subjects = state.subjects.sort((a, b) => a.sortOrder - b.sortOrder);
 
   const academicYearId = crypto.randomUUID();
   state.academicYears.push({
@@ -241,7 +240,7 @@ function seedProfileData(state: LocalDatabaseState, profileId: string): void {
   state.terms.push(...createdTerms);
 
   for (const term of createdTerms) {
-    for (const subj of state.subjects) {
+    for (const subj of state.subjects.filter((s) => s.slug !== "combined-mathematics")) {
       const tsId = crypto.randomUUID();
       state.termSubjects.push({
         id: tsId,
@@ -435,16 +434,22 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
     for (const tt of state.timetableSessions) {
       if (tt.subjectId === legacySubj.id) tt.subjectId = pureSubj.id;
     }
-    for (const ex of state.exams) {
-      if (ex.subjectId === legacySubj.id) ex.subjectId = pureSubj.id;
-    }
     for (const d of state.dailyStudyEntries) {
       if (d.subjectId === legacySubj.id) d.subjectId = pureSubj.id;
     }
     state.termSubjects = state.termSubjects.filter(
       (ts) => ts.subjectId !== legacySubj.id
     );
-    state.subjects = state.subjects.filter((s) => s.id !== legacySubj.id);
+  }
+
+  if (!state.subjects.some((s) => s.slug === "combined-mathematics")) {
+    state.subjects.push({
+      id: crypto.randomUUID(),
+      slug: "combined-mathematics",
+      name: "Combined Mathematics",
+      colorHex: "#6366f1",
+      sortOrder: 5,
+    });
   }
 
   for (const cat of state.practiceCategories) {
@@ -786,7 +791,7 @@ function buildDailyBundle(
     string,
     Record<StudyCategory, number>
   > = {};
-  for (const subj of state.subjects) {
+  for (const subj of state.subjects.filter((s) => s.slug !== "combined-mathematics")) {
     timerSecondsBySubjectCategory[subj.id] = {
       mcq: 0,
       structure: 0,
@@ -828,7 +833,28 @@ export class LocalStudyHubRepository implements StudyHubRepository {
 
   async listSubjects(): Promise<SubjectRecord[]> {
     const state = await readState();
-    return [...state.subjects].sort((a, b) => a.sortOrder - b.sortOrder);
+    return state.subjects
+      .filter((s) => s.slug !== "combined-mathematics")
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+  }
+
+  async listExamSubjects(): Promise<SubjectRecord[]> {
+    const state = await mutateState((draft) => {
+      if (!draft.subjects.some((s) => s.slug === "combined-mathematics")) {
+        draft.subjects.push({
+          id: crypto.randomUUID(),
+          slug: "combined-mathematics",
+          name: "Combined Mathematics",
+          colorHex: "#6366f1",
+          sortOrder: 5,
+        });
+      }
+      return draft.subjects;
+    });
+    return [...state].sort(
+      (a, b) =>
+        EXAM_SUBJECT_SLUGS.indexOf(a.slug) - EXAM_SUBJECT_SLUGS.indexOf(b.slug)
+    );
   }
 
   async signupProfile(input: CreateProfileInput): Promise<UserProfile> {
@@ -1051,7 +1077,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     await activateDueStartTasksForProfile(profileId);
     const state = await readState();
     return {
-      subjects: state.subjects,
+      subjects: state.subjects.filter((s) => s.slug !== "combined-mathematics"),
       terms: state.terms
         .filter((t) => t.profileId === profileId)
         .sort((a, b) => a.termNumber - b.termNumber),

@@ -12,7 +12,7 @@ export type ActiveSubjectSlug =
   | "applied-mathematics";
 
 export interface SubjectTheme {
-  slug: ActiveSubjectSlug;
+  slug: SubjectSlug;
   name: string;
   shortName: string;
   hex: string;
@@ -68,17 +68,16 @@ export const SUBJECTS: Record<SubjectSlug, SubjectTheme> = {
     dotClass: "bg-pink-500",
     barClass: "bg-pink-500",
   },
-  // Legacy fallback mapping for older historical rows
   "combined-mathematics": {
-    slug: "pure-mathematics",
+    slug: "combined-mathematics",
     name: "Combined Mathematics",
     shortName: "Combined Maths",
-    hex: "#8b5cf6",
-    bgSoft: "bg-violet-500/12",
-    borderSoft: "border-violet-500/30",
-    textClass: "text-violet-600 dark:text-violet-400",
-    dotClass: "bg-violet-500",
-    barClass: "bg-violet-500",
+    hex: "#6366f1",
+    bgSoft: "bg-indigo-500/12",
+    borderSoft: "border-indigo-500/30",
+    textClass: "text-indigo-600 dark:text-indigo-400",
+    dotClass: "bg-indigo-500",
+    barClass: "bg-indigo-500",
   },
 };
 
@@ -92,6 +91,14 @@ export const SUBJECT_LIST: SubjectTheme[] = [
 export const ACTIVE_SUBJECT_SLUGS: ActiveSubjectSlug[] = [
   "physics",
   "chemistry",
+  "pure-mathematics",
+  "applied-mathematics",
+];
+
+export const EXAM_SUBJECT_SLUGS: SubjectSlug[] = [
+  "physics",
+  "chemistry",
+  "combined-mathematics",
   "pure-mathematics",
   "applied-mathematics",
 ];

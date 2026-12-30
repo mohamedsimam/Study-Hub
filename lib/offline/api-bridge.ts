@@ -8,6 +8,7 @@ import {
   computeExamAnalytics,
   computeWeeklyTrackerMetrics,
   getCurrentAndNextTimetableSlots,
+  getRevisionStageTitleAndDescription,
   isTaskOverdue,
 } from "@/lib/analytics/calculations";
 import {
@@ -497,7 +498,8 @@ function rebuildDashboardSnapshot(profileId: string): void {
   const studySessions = academics?.studySessions ?? [];
 
   const termMap = new Map(terms.map((t) => [t.id, t]));
-  const subjMap = new Map(subjects.map((s) => [s.id, s]));
+  const allSubjectsForMap = [...subjects, ...(examsCache?.subjects ?? [])];
+  const subjMap = new Map(allSubjectsForMap.map((s) => [s.id, s]));
   const chMap = new Map(chapters.map((c) => [c.id, c]));
   const catMap = new Map(practiceCategories.map((c) => [c.id, c]));
 
@@ -1416,8 +1418,10 @@ function applyOptimisticMutation(
     const id = pathname.slice("/api/tasks/".length);
     if (method === "PATCH") {
       let updatedTask: TaskRecord | null = null;
+      let prevTaskStatus: TaskRecord["status"] | null = null;
       const patchTask = (t: TaskRecord): TaskRecord => {
         if (t.id !== id) return t;
+        prevTaskStatus = t.status;
         const nextStatus =
           (body?.status as TaskRecord["status"] | undefined) ?? t.status;
         let nextStartDate =
@@ -1444,8 +1448,66 @@ function applyOptimisticMutation(
         updatedTask = merged;
         return merged;
       };
+
+      const maybeAppendNextRevision = (
+        tasksList: TaskRecord[],
+        chaptersList: ChapterRecord[]
+      ): TaskRecord[] => {
+        const u = updatedTask;
+        if (
+          !u ||
+          u.status !== "completed" ||
+          prevTaskStatus === "completed" ||
+          !u.revisionChapterId ||
+          (u.revisionStage !== 1 && u.revisionStage !== 2)
+        ) {
+          return tasksList;
+        }
+        const nextStage = (u.revisionStage + 1) as 2 | 3;
+        if (
+          tasksList.some(
+            (t) =>
+              t.revisionChapterId === u.revisionChapterId &&
+              t.revisionStage === nextStage
+          )
+        ) {
+          return tasksList;
+        }
+        const revChapter = chaptersList.find(
+          (c) => c.id === u.revisionChapterId
+        );
+        const chName =
+          revChapter?.name ??
+          u.title.replace(/^3-4-7 Revision #\d+ \(Day \+\d+\):\s*/, "");
+        const { title, description, offsetDays } =
+          getRevisionStageTitleAndDescription(nextStage, chName, today);
+        const nextRevTask: TaskRecord = {
+          id: newClientUuid(),
+          termId: u.termId,
+          subjectId: u.subjectId,
+          chapterId: u.revisionChapterId,
+          practiceCategoryId: null,
+          revisionChapterId: u.revisionChapterId,
+          revisionStage: nextStage,
+          title,
+          description,
+          priority: "high",
+          startDate: null,
+          dueDate: addDaysToDateString(today, offsetDays),
+          status: "not_started",
+          completedAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        return [nextRevTask, ...tasksList];
+      };
+
       if (academics) {
-        const nextTasks = academics.tasks.map(patchTask);
+        const patchedTasks = academics.tasks.map(patchTask);
+        const nextTasks = maybeAppendNextRevision(
+          patchedTasks,
+          academics.chapters
+        );
         const activatedTerms = updatedTask
           ? activateTermInList(academics.terms, (updatedTask as TaskRecord).termId, today)
           : academics.terms;
@@ -1456,9 +1518,13 @@ function applyOptimisticMutation(
         );
       }
       if (tasksCache) {
+        const patchedTasks = tasksCache.tasks.map(patchTask);
         writeCachedApiResponse(
           "/api/tasks",
-          { ...tasksCache, tasks: tasksCache.tasks.map(patchTask) },
+          {
+            ...tasksCache,
+            tasks: maybeAppendNextRevision(patchedTasks, tasksCache.chapters),
+          },
           profileId
         );
       }
@@ -1583,6 +1649,43 @@ function applyOptimisticMutation(
               ? { ...t, status: "completed", completedAt: nowIso, updatedAt: nowIso }
               : t
           );
+          if (
+            updatedChapter &&
+            !nextTasks.some(
+              (t) => t.revisionChapterId === id && t.revisionStage === 1
+            )
+          ) {
+            const chDone = updatedChapter as ChapterRecord;
+            const ts = academics.termSubjects.find(
+              (item) => item.id === chDone.termSubjectId
+            );
+            if (ts) {
+              const compDate = chDone.completedDate || today;
+              const { title, description, offsetDays } =
+                getRevisionStageTitleAndDescription(1, chDone.name, compDate);
+              nextTasks = [
+                {
+                  id: newClientUuid(),
+                  termId: ts.termId,
+                  subjectId: ts.subjectId,
+                  chapterId: id,
+                  practiceCategoryId: null,
+                  revisionChapterId: id,
+                  revisionStage: 1,
+                  title,
+                  description,
+                  priority: "high",
+                  startDate: null,
+                  dueDate: addDaysToDateString(compDate, offsetDays),
+                  status: "not_started",
+                  completedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                ...nextTasks,
+              ];
+            }
+          }
         }
         writeCachedApiResponse(
           "/api/academics",
