@@ -1,16 +1,21 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   BookOpenCheck,
   Calendar,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
   Info,
   Moon,
+  RotateCcw,
   Save,
   Table2,
+  TrendingUp,
+  X,
 } from "lucide-react";
 import {
   Card,
@@ -28,6 +33,13 @@ import {
   formatColomboDateLabel,
   toColomboDateString,
 } from "@/lib/date/colombo";
+import {
+  calculateEveningSleepMinutes,
+  calculateNightSleepMinutes,
+  classifySleepMinutes,
+  formatMinutesToReadableDuration,
+  OPTIMAL_SLEEP_MINUTES,
+} from "@/lib/sleep/calculations";
 import type {
   DailyRecordBundle,
   StudyCategory,
@@ -65,42 +77,95 @@ export function DailyTrackerView() {
     Record<string, string>
   >({});
   const [eveningSleepDraft, setEveningSleepDraft] = useState("0");
+  const [eveningSleepStartDraft, setEveningSleepStartDraft] = useState("");
+  const [eveningSleepEndDraft, setEveningSleepEndDraft] = useState("");
   const [nightSleepDraft, setNightSleepDraft] = useState("0");
+  const [nightSleepOverrideDraft, setNightSleepOverrideDraft] = useState(false);
   const [sleepingTimeDraft, setSleepingTimeDraft] = useState("");
 
-  const syncDraftsFromBundle = useCallback(
-    (bundle: DailyRecordBundle, subjectsList: SubjectRecord[]) => {
-      const checks: Record<string, boolean> = {};
-      const times: Record<string, string> = {};
-      for (const act of bundle.activities) {
-        checks[act.activityKey] = act.completed;
-        times[act.activityKey] = act.actualTime ?? "";
-      }
-      setRoutineChecks(checks);
-      setRoutineTimes(times);
+  // Track active load sequence and dirty keys so in-flight saves never clobber newer typing/ticks
+  const loadSeqRef = useRef(0);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const subjectsRef = useRef<SubjectRecord[]>([]);
 
-      const studyDrafts: Record<string, string> = {};
-      for (const subj of subjectsList) {
-        for (const cat of getStudyCategoriesForSubject(subj.slug)) {
-          const found = bundle.manualStudyEntries.find(
-            (e) => e.subjectId === subj.id && e.category === cat.key
-          );
-          studyDrafts[`${subj.id}:${cat.key}`] = String(
-            found?.durationMinutes ?? 0
-          );
+  const syncDraftsFromBundle = useCallback(
+    (
+      bundle: DailyRecordBundle,
+      subjectsList: SubjectRecord[],
+      options?: { respectDirty?: boolean }
+    ) => {
+      const respectDirty = Boolean(options?.respectDirty);
+      const dirty = dirtyKeysRef.current;
+
+      setRoutineChecks((prev) => {
+        const next: Record<string, boolean> = respectDirty ? { ...prev } : {};
+        for (const act of bundle.activities) {
+          const key = `check:${act.activityKey}`;
+          if (!respectDirty || !dirty.has(key)) {
+            next[act.activityKey] = act.completed;
+          }
         }
+        return next;
+      });
+
+      setRoutineTimes((prev) => {
+        const next: Record<string, string> = respectDirty ? { ...prev } : {};
+        for (const act of bundle.activities) {
+          const key = `time:${act.activityKey}`;
+          if (!respectDirty || !dirty.has(key)) {
+            next[act.activityKey] = act.actualTime ?? "";
+          }
+        }
+        return next;
+      });
+
+      setManualStudyDrafts((prev) => {
+        const next: Record<string, string> = respectDirty ? { ...prev } : {};
+        for (const subj of subjectsList) {
+          for (const cat of getStudyCategoriesForSubject(subj.slug)) {
+            const draftKey = `${subj.id}:${cat.key}`;
+            if (!respectDirty || !dirty.has(`study:${draftKey}`)) {
+              const found = bundle.manualStudyEntries.find(
+                (e) => e.subjectId === subj.id && e.category === cat.key
+              );
+              next[draftKey] = String(found?.durationMinutes ?? 0);
+            }
+          }
+        }
+        return next;
+      });
+
+      if (!respectDirty || !dirty.has("sleep:eveningMinutes")) {
+        setEveningSleepDraft(String(bundle.sleep.eveningSleepMinutes ?? 0));
       }
-      setManualStudyDrafts(studyDrafts);
-      setEveningSleepDraft(String(bundle.sleep.eveningSleepMinutes ?? 0));
-      setNightSleepDraft(String(bundle.sleep.nightSleepMinutes ?? 0));
-      setSleepingTimeDraft(bundle.sleep.sleepingTime ?? "");
+      if (!respectDirty || !dirty.has("sleep:eveningStart")) {
+        setEveningSleepStartDraft(bundle.sleep.eveningSleepStart ?? "");
+      }
+      if (!respectDirty || !dirty.has("sleep:eveningEnd")) {
+        setEveningSleepEndDraft(bundle.sleep.eveningSleepEnd ?? "");
+      }
+      if (!respectDirty || !dirty.has("sleep:nightMinutes")) {
+        setNightSleepDraft(String(bundle.sleep.nightSleepMinutes ?? 0));
+      }
+      if (!respectDirty || !dirty.has("sleep:nightOverride")) {
+        setNightSleepOverrideDraft(
+          Boolean(bundle.sleep.nightSleepManualOverride)
+        );
+      }
+      if (!respectDirty || !dirty.has("sleep:sleepingTime")) {
+        setSleepingTimeDraft(bundle.sleep.sleepingTime ?? "");
+      }
     },
     []
   );
 
   const loadData = useCallback(
-    async (targetDate: string) => {
-      setLoading(true);
+    async (targetDate: string, opts?: { background?: boolean }) => {
+      const seq = ++loadSeqRef.current;
+      if (!opts?.background) {
+        dirtyKeysRef.current.clear();
+        setLoading(true);
+      }
       try {
         const res = await fetch(
           `/api/daily-tracker?date=${encodeURIComponent(targetDate)}&weekAnchor=${encodeURIComponent(targetDate)}`,
@@ -111,16 +176,23 @@ export function DailyTrackerView() {
           throw new Error(errJson.error || "Failed to load daily record.");
         }
         const json = (await res.json()) as DailyTrackerApiResponse;
+        if (seq !== loadSeqRef.current) return;
+        subjectsRef.current = json.subjects;
         setFullResponse(json);
         setData(json.daily);
-        syncDraftsFromBundle(json.daily, json.subjects);
+        syncDraftsFromBundle(json.daily, json.subjects, {
+          respectDirty: Boolean(opts?.background),
+        });
         setErrorMsg("");
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorMsg(
           err instanceof Error ? err.message : "Failed to load daily record."
         );
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [syncDraftsFromBundle]
@@ -133,32 +205,98 @@ export function DailyTrackerView() {
     return () => clearTimeout(id);
   }, [selectedDate, loadData]);
 
-  const flashSaved = (msg = "Saved to database") => {
+  const flashSaved = useCallback((msg = "Saved to database") => {
     setErrorMsg("");
     setSavingMsg(msg);
-    window.setTimeout(() => setSavingMsg(""), 2200);
-  };
+  }, []);
 
-  const patchDaily = async (payload: Record<string, unknown>) => {
-    setErrorMsg("");
-    try {
-      const res = await fetch("/api/daily-tracker", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || "Failed to save daily record.");
+  useEffect(() => {
+    if (!savingMsg) return undefined;
+    const id = window.setTimeout(() => setSavingMsg(""), 2400);
+    return () => window.clearTimeout(id);
+  }, [savingMsg]);
+
+  const applyConfirmedBundleToState = useCallback(
+    (updatedBundle: DailyRecordBundle, dirtyKeyToClear?: string) => {
+      if (dirtyKeyToClear) {
+        dirtyKeysRef.current.delete(dirtyKeyToClear);
       }
-      flashSaved();
-      await loadData(selectedDate);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Could not save daily record."
-      );
-    }
-  };
+      if (updatedBundle.recordDate === selectedDate) {
+        setData(updatedBundle);
+        if (subjectsRef.current.length > 0) {
+          syncDraftsFromBundle(updatedBundle, subjectsRef.current, {
+            respectDirty: true,
+          });
+        }
+        setFullResponse((prev) => {
+          if (!prev) return prev;
+          const nextWeekly = prev.weekly.map((day) =>
+            day.recordDate === updatedBundle.recordDate ? updatedBundle : day
+          );
+          const checkable = nextWeekly.flatMap((d) =>
+            d.activities.filter((a) => !a.isTimeEntry)
+          );
+          const completedCount = checkable.filter((a) => a.completed).length;
+          const totalSleepMin = nextWeekly.reduce(
+            (sum, d) =>
+              sum + d.sleep.nightSleepMinutes + d.sleep.eveningSleepMinutes,
+            0
+          );
+          return {
+            ...prev,
+            daily: updatedBundle,
+            weekly: nextWeekly,
+            weeklyMetrics: {
+              ...prev.weeklyMetrics,
+              routineCompletionPercent:
+                checkable.length > 0
+                  ? Math.round((completedCount / checkable.length) * 100)
+                  : 0,
+              totalSleepHours: Number((totalSleepMin / 60).toFixed(2)),
+            },
+          };
+        });
+      } else {
+        setFullResponse((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            weekly: prev.weekly.map((day) =>
+              day.recordDate === updatedBundle.recordDate ? updatedBundle : day
+            ),
+          };
+        });
+      }
+    },
+    [selectedDate, syncDraftsFromBundle]
+  );
+
+  const patchDaily = useCallback(
+    async (payload: Record<string, unknown>, dirtyKey?: string) => {
+      setErrorMsg("");
+      try {
+        const res = await fetch("/api/daily-tracker", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || "Failed to save daily record.");
+        }
+        const json = (await res.json()) as { daily?: DailyRecordBundle };
+        if (json.daily) {
+          applyConfirmedBundleToState(json.daily, dirtyKey);
+        }
+        flashSaved();
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not save daily record."
+        );
+      }
+    },
+    [applyConfirmedBundleToState, flashSaved]
+  );
 
   const handleSaveAllDaily = async () => {
     if (!data || !fullResponse) return;
@@ -190,30 +328,53 @@ export function DailyTrackerView() {
       const res = await fetch("/api/daily-tracker", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              type: "batch",
-              date: selectedDate,
-              activities,
-              manualStudy,
-              sleep: {
-                eveningSleepMinutes: Math.max(
-                  0,
-                  Math.round(Number(eveningSleepDraft) || 0)
-                ),
-                nightSleepMinutes: Math.max(
-                  0,
-                  Math.round(Number(nightSleepDraft) || 0)
-                ),
-                sleepingTime: sleepingTimeDraft,
-              },
-            }),
-        });
+        body: JSON.stringify({
+          type: "batch",
+          date: selectedDate,
+          isSaved: true,
+          activities,
+          manualStudy,
+          sleep: {
+            eveningSleepMinutes: Math.max(
+              0,
+              Math.round(Number(eveningSleepDraft) || 0)
+            ),
+            eveningSleepStart: eveningSleepStartDraft,
+            eveningSleepEnd: eveningSleepEndDraft,
+            nightSleepMinutes: Math.max(
+              0,
+              Math.round(Number(nightSleepDraft) || 0)
+            ),
+            nightSleepManualOverride: nightSleepOverrideDraft,
+            sleepingTime: sleepingTimeDraft,
+          },
+        }),
+      });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || "Failed to save daily record.");
       }
-      flashSaved("All daily data permanently saved!");
-      await loadData(selectedDate);
+      const json = (await res.json()) as { daily?: DailyRecordBundle };
+      dirtyKeysRef.current.clear();
+      if (json.daily) {
+        setData(json.daily);
+        syncDraftsFromBundle(json.daily, fullResponse.subjects, {
+          respectDirty: false,
+        });
+        setFullResponse((prev) =>
+          prev
+            ? {
+                ...prev,
+                daily: json.daily!,
+                weekly: prev.weekly.map((d) =>
+                  d.recordDate === json.daily!.recordDate ? json.daily! : d
+                ),
+              }
+            : prev
+        );
+      }
+      flashSaved("Daily record saved!");
+      void loadData(selectedDate, { background: true });
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to save daily record."
@@ -284,9 +445,19 @@ export function DailyTrackerView() {
       ? Math.round((completedActivities / checkableActivities.length) * 100)
       : 0;
 
-  const totalSleepMinutes =
-    Math.max(0, Math.round(Number(eveningSleepDraft) || 0)) +
-    Math.max(0, Math.round(Number(nightSleepDraft) || 0));
+  const eveningMinutesNum = Math.max(
+    0,
+    Math.round(Number(eveningSleepDraft) || 0)
+  );
+  const nightMinutesNum = Math.max(0, Math.round(Number(nightSleepDraft) || 0));
+  const totalSleepMinutes = eveningMinutesNum + nightMinutesNum;
+  const wakeUpTimeDraft = routineTimes["wake_up_time"] ?? "";
+  const autoNightSleepPreview = calculateNightSleepMinutes(
+    daily?.previousDaySleepingTime ?? "",
+    wakeUpTimeDraft
+  );
+  const sleepStatus = classifySleepMinutes(totalSleepMinutes);
+  const sleepDiffMinutes = totalSleepMinutes - OPTIMAL_SLEEP_MINUTES;
 
   return (
     <div className="space-y-6">
@@ -455,52 +626,113 @@ export function DailyTrackerView() {
                       routineChecks[act.activityKey] ?? act.completed;
                     const actualTime =
                       routineTimes[act.activityKey] ?? act.actualTime;
+                    const showRedCross = Boolean(daily.isSaved) && !checked;
                     return (
                       <tr
                         key={act.activityKey}
                         className="hover:bg-[var(--bg-elevated)]/40 transition-colors"
                       >
                         <td className="py-2.5 pr-3">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const nextChecked = e.target.checked;
+                          <button
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            aria-label={`${act.activityLabel} status`}
+                            title={
+                              checked
+                                ? "Completed"
+                                : showRedCross
+                                  ? "Not completed"
+                                  : "Mark completed"
+                            }
+                            onClick={() => {
+                              const nextChecked = !checked;
+                              const dirtyKey = `check:${act.activityKey}`;
+                              dirtyKeysRef.current.add(dirtyKey);
                               setRoutineChecks((prev) => ({
                                 ...prev,
                                 [act.activityKey]: nextChecked,
                               }));
-                              void patchDaily({
-                                type: "activity",
-                                date: selectedDate,
-                                activityKey: act.activityKey,
-                                completed: nextChecked,
-                              });
+                              void patchDaily(
+                                {
+                                  type: "activity",
+                                  date: selectedDate,
+                                  activityKey: act.activityKey,
+                                  completed: nextChecked,
+                                },
+                                dirtyKey
+                              );
                             }}
-                            className="h-5 w-5 rounded accent-emerald-500 cursor-pointer"
-                          />
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                              checked
+                                ? "border-emerald-500 bg-emerald-500 text-white"
+                                : showRedCross
+                                  ? "border-rose-500/80 bg-rose-500/15 text-rose-500"
+                                  : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-transparent hover:border-blue-500"
+                            }`}
+                          >
+                            {checked ? (
+                              <Check className="h-4 w-4 stroke-[3]" />
+                            ) : showRedCross ? (
+                              <X className="h-4 w-4 stroke-[3]" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5 opacity-0" />
+                            )}
+                          </button>
                         </td>
                         <td className="py-2.5 px-3 font-medium text-[var(--text-primary)] whitespace-nowrap">
-                          {act.activityLabel}
+                          <span>{act.activityLabel}</span>
+                          {showRedCross && !act.isTimeEntry && (
+                            <span className="ml-2 text-[10px] font-normal text-rose-500">
+                              Not completed
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 pl-3 text-right sm:text-left">
                           <input
                             type="time"
                             value={actualTime}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const nextTime = e.target.value;
+                              dirtyKeysRef.current.add(
+                                `time:${act.activityKey}`
+                              );
                               setRoutineTimes((prev) => ({
                                 ...prev,
-                                [act.activityKey]: e.target.value,
-                              }))
-                            }
+                                [act.activityKey]: nextTime,
+                              }));
+                              if (
+                                act.activityKey === "wake_up_time" &&
+                                !nightSleepOverrideDraft &&
+                                daily.previousDaySleepingTime
+                              ) {
+                                const autoMin = calculateNightSleepMinutes(
+                                  daily.previousDaySleepingTime,
+                                  nextTime
+                                );
+                                if (autoMin !== null) {
+                                  dirtyKeysRef.current.add(
+                                    "sleep:nightMinutes"
+                                  );
+                                  setNightSleepDraft(String(autoMin));
+                                }
+                              }
+                            }}
                             onBlur={(e) => {
-                              if (e.target.value !== act.actualTime) {
-                                void patchDaily({
-                                  type: "activity",
-                                  date: selectedDate,
-                                  activityKey: act.activityKey,
-                                  actualTime: e.target.value,
-                                });
+                              const val = e.target.value;
+                              const dirtyKey = `time:${act.activityKey}`;
+                              if (val !== act.actualTime) {
+                                void patchDaily(
+                                  {
+                                    type: "activity",
+                                    date: selectedDate,
+                                    activityKey: act.activityKey,
+                                    actualTime: val,
+                                  },
+                                  dirtyKey
+                                );
+                              } else {
+                                dirtyKeysRef.current.delete(dirtyKey);
                               }
                             }}
                             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
@@ -579,12 +811,13 @@ export function DailyTrackerView() {
                                 type="number"
                                 min={0}
                                 value={draftVal}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  dirtyKeysRef.current.add(`study:${draftKey}`);
                                   setManualStudyDrafts((prev) => ({
                                     ...prev,
                                     [draftKey]: e.target.value,
-                                  }))
-                                }
+                                  }));
+                                }}
                                 onBlur={(e) => {
                                   const nextVal = Math.max(
                                     0,
@@ -596,14 +829,20 @@ export function DailyTrackerView() {
                                         m.subjectId === subj.id &&
                                         m.category === cat.key
                                     )?.durationMinutes ?? 0;
+                                  const dirtyKey = `study:${draftKey}`;
                                   if (nextVal !== savedVal) {
-                                    void patchDaily({
-                                      type: "manual_study",
-                                      date: selectedDate,
-                                      subjectId: subj.id,
-                                      category: cat.key,
-                                      durationMinutes: nextVal,
-                                    });
+                                    void patchDaily(
+                                      {
+                                        type: "manual_study",
+                                        date: selectedDate,
+                                        subjectId: subj.id,
+                                        category: cat.key,
+                                        durationMinutes: nextVal,
+                                      },
+                                      dirtyKey
+                                    );
+                                  } else {
+                                    dirtyKeysRef.current.delete(dirtyKey);
                                   }
                                 }}
                                 className="w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-right text-xs tabular-nums outline-none focus:border-blue-500"
@@ -631,58 +870,205 @@ export function DailyTrackerView() {
 
           {/* Daily Summary & Sleep */}
           <Card>
-            <div className="flex items-center gap-2 mb-4">
-              <Moon className="h-4 w-4 text-violet-500" />
-              <h2 className="text-base font-semibold">Daily Summary & Sleep</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2">
+                <Moon className="h-4 w-4 text-violet-500" />
+                <h2 className="text-base font-semibold">Daily Summary & Sleep</h2>
+                {sleepStatus !== "unlogged" && (
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border ${
+                      sleepStatus === "optimal"
+                        ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : sleepStatus === "harm_excess"
+                          ? "border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          : "border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    }`}
+                  >
+                    {sleepStatus === "optimal"
+                      ? "Optimal 6h Target"
+                      : sleepStatus === "harm_excess"
+                        ? `Harm Sleep (+${formatMinutesToReadableDuration(sleepDiffMinutes)} over 6h)`
+                        : `Sleep Deficit (-${formatMinutesToReadableDuration(sleepDiffMinutes)} under 6h)`}
+                  </span>
+                )}
+              </div>
+              <Link
+                href="/sleep-analytics"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <TrendingUp className="h-3.5 w-3.5 text-violet-500" />
+                <span>Sleep Analytics</span>
+              </Link>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                <div className="text-xs text-[var(--text-secondary)] flex items-center gap-1.5">
-                  <Clock className="h-3.5 w-3.5 text-blue-500" />
-                  <span>Total Study Hours</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 flex flex-col justify-between">
+                <div>
+                  <div className="text-xs text-[var(--text-secondary)] flex items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5 text-blue-500" />
+                    <span>Total Study Hours</span>
+                  </div>
+                  <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
+                    {(grandTotalSeconds / 3600).toFixed(2)} hrs
+                  </div>
                 </div>
-                <div className="mt-1.5 text-2xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
-                  {(grandTotalSeconds / 3600).toFixed(2)} hrs
+                <div className="mt-2 text-[11px] text-[var(--text-muted)]">
+                  Total Sleep Today:{" "}
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {formatMinutesAsHours(totalSleepMinutes)}
+                  </span>{" "}
+                  (Target: 6h)
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                <label className="block text-xs text-[var(--text-secondary)] mb-1.5">
-                  Evening Sleep (minutes)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={eveningSleepDraft}
-                  onChange={(e) => setEveningSleepDraft(e.target.value)}
-                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
-                />
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-[var(--text-secondary)]">
+                    Evening Sleep
+                  </label>
+                  <span className="text-[11px] font-semibold text-violet-500 tabular-nums">
+                    {formatMinutesAsHours(eveningMinutesNum)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <span className="block text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Start Time
+                    </span>
+                    <input
+                      type="time"
+                      value={eveningSleepStartDraft}
+                      onChange={(e) => {
+                        const start = e.target.value;
+                        dirtyKeysRef.current.add("sleep:eveningStart");
+                        setEveningSleepStartDraft(start);
+                        const calc = calculateEveningSleepMinutes(
+                          start,
+                          eveningSleepEndDraft
+                        );
+                        if (calc !== null) {
+                          dirtyKeysRef.current.add("sleep:eveningMinutes");
+                          setEveningSleepDraft(String(calc));
+                        }
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Waked Up
+                    </span>
+                    <input
+                      type="time"
+                      value={eveningSleepEndDraft}
+                      onChange={(e) => {
+                        const end = e.target.value;
+                        dirtyKeysRef.current.add("sleep:eveningEnd");
+                        setEveningSleepEndDraft(end);
+                        const calc = calculateEveningSleepMinutes(
+                          eveningSleepStartDraft,
+                          end
+                        );
+                        if (calc !== null) {
+                          dirtyKeysRef.current.add("sleep:eveningMinutes");
+                          setEveningSleepDraft(String(calc));
+                        }
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[var(--text-muted)] mb-0.5">
+                    Duration (minutes — auto or edit)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={eveningSleepDraft}
+                    onChange={(e) => {
+                      dirtyKeysRef.current.add("sleep:eveningMinutes");
+                      setEveningSleepDraft(e.target.value);
+                    }}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
+                  />
+                </div>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                <label className="block text-xs text-[var(--text-secondary)] mb-1.5">
-                  Night Sleep (minutes)
-                </label>
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-[var(--text-secondary)]">
+                    Night Sleep (minutes)
+                  </label>
+                  <span className="text-[11px] font-semibold text-violet-500 tabular-nums">
+                    {formatMinutesAsHours(nightMinutesNum)}
+                  </span>
+                </div>
                 <input
                   type="number"
                   min={0}
                   value={nightSleepDraft}
-                  onChange={(e) => setNightSleepDraft(e.target.value)}
+                  onChange={(e) => {
+                    dirtyKeysRef.current.add("sleep:nightMinutes");
+                    dirtyKeysRef.current.add("sleep:nightOverride");
+                    setNightSleepOverrideDraft(true);
+                    setNightSleepDraft(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
                 />
+                <div className="text-[10px] text-[var(--text-muted)] leading-snug">
+                  {daily.previousDaySleepingTime && wakeUpTimeDraft ? (
+                    nightSleepOverrideDraft ? (
+                      <div className="flex items-center justify-between gap-1">
+                        <span>Edited manually</span>
+                        {autoNightSleepPreview !== null && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              dirtyKeysRef.current.add("sleep:nightMinutes");
+                              dirtyKeysRef.current.add("sleep:nightOverride");
+                              setNightSleepOverrideDraft(false);
+                              setNightSleepDraft(String(autoNightSleepPreview));
+                            }}
+                            className="inline-flex items-center gap-1 text-blue-500 hover:underline font-medium"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            <span>Use auto ({autoNightSleepPreview}m)</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span>
+                        Auto: {daily.previousDaySleepingTime} (prev night) →{" "}
+                        {wakeUpTimeDraft} (today wake)
+                      </span>
+                    )
+                  ) : (
+                    <span>
+                      Calculated automatically from yesterday&apos;s sleeping
+                      time + today&apos;s wake-up time (or enter manually).
+                    </span>
+                  )}
+                </div>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                <label className="block text-xs text-[var(--text-secondary)] mb-1.5">
-                  Sleeping Time · Total: {formatMinutesAsHours(totalSleepMinutes)}
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Tonight&apos;s Sleeping Time
                 </label>
                 <input
                   type="time"
                   value={sleepingTimeDraft}
-                  onChange={(e) => setSleepingTimeDraft(e.target.value)}
+                  onChange={(e) => {
+                    dirtyKeysRef.current.add("sleep:sleepingTime");
+                    setSleepingTimeDraft(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-semibold outline-none focus:border-blue-500"
                 />
+                <div className="text-[10px] text-[var(--text-muted)] leading-snug">
+                  Pairs with tomorrow&apos;s ({addDaysToDateString(selectedDate, 1)})
+                  wake-up time to auto-calculate tomorrow&apos;s Night Sleep.
+                </div>
               </div>
             </div>
 
@@ -739,36 +1125,53 @@ export function DailyTrackerView() {
                       const entry = day.activities.find(
                         (a) => a.activityKey === tpl.activityKey
                       );
+                      const done = Boolean(entry?.completed);
+                      const savedNotDone = Boolean(day.isSaved) && !done;
                       return (
                         <td key={day.recordDate} className="py-2 px-2 text-center">
                           {tpl.isTimeEntry ? (
                             <input
+                              key={`${day.recordDate}:${tpl.activityKey}:${entry?.actualTime ?? ""}`}
                               type="time"
                               defaultValue={entry?.actualTime ?? ""}
-                              onBlur={(e) =>
-                                void patchDaily({
-                                  type: "activity",
-                                  date: day.recordDate,
-                                  activityKey: tpl.activityKey,
-                                  actualTime: e.target.value,
-                                })
-                              }
+                              onBlur={(e) => {
+                                if (e.target.value !== (entry?.actualTime ?? "")) {
+                                  void patchDaily({
+                                    type: "activity",
+                                    date: day.recordDate,
+                                    activityKey: tpl.activityKey,
+                                    actualTime: e.target.value,
+                                  });
+                                }
+                              }}
                               className="w-20 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1 py-0.5 text-[11px]"
                             />
                           ) : (
-                            <input
-                              type="checkbox"
-                              checked={Boolean(entry?.completed)}
-                              onChange={(e) =>
+                            <button
+                              type="button"
+                              aria-label={`${tpl.activityLabel} on ${day.recordDate}`}
+                              onClick={() =>
                                 void patchDaily({
                                   type: "activity",
                                   date: day.recordDate,
                                   activityKey: tpl.activityKey,
-                                  completed: e.target.checked,
+                                  completed: !done,
                                 })
                               }
-                              className="h-4 w-4 accent-emerald-500 cursor-pointer"
-                            />
+                              className={`inline-flex h-5 w-5 items-center justify-center rounded border transition-colors ${
+                                done
+                                  ? "border-emerald-500 bg-emerald-500 text-white"
+                                  : savedNotDone
+                                    ? "border-rose-500/80 bg-rose-500/15 text-rose-500"
+                                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-transparent"
+                              }`}
+                            >
+                              {done ? (
+                                <Check className="h-3.5 w-3.5 stroke-[3]" />
+                              ) : savedNotDone ? (
+                                <X className="h-3.5 w-3.5 stroke-[3]" />
+                              ) : null}
+                            </button>
                           )}
                         </td>
                       );

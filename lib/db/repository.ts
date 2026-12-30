@@ -1,3 +1,4 @@
+import type { SleepAnalyticsDayInput } from "@/lib/sleep/calculations";
 import type {
   ChapterLearningStatus,
   ChapterRecord,
@@ -55,7 +56,11 @@ export interface DailyBatchUpdateInput {
     eveningSleepMinutes?: number;
     nightSleepMinutes?: number;
     sleepingTime?: string;
+    eveningSleepStart?: string;
+    eveningSleepEnd?: string;
+    nightSleepManualOverride?: boolean;
   };
+  isSaved?: boolean;
   notes?: string;
 }
 
@@ -74,7 +79,8 @@ export interface StudyHubRepository {
     patch: UpdateProfileInput
   ): Promise<UserProfile>;
 
-  // Dashboard & Academic Workspace
+  // Subjects & Dashboard & Academic Workspace
+  listSubjects(): Promise<SubjectRecord[]>;
   getDashboardSnapshot(profileId: string): Promise<DashboardSnapshot>;
   getAcademicWorkspace(profileId: string): Promise<AcademicWorkspaceData>;
 
@@ -255,6 +261,9 @@ export interface StudyHubRepository {
       eveningSleepMinutes?: number;
       nightSleepMinutes?: number;
       sleepingTime?: string;
+      eveningSleepStart?: string;
+      eveningSleepEnd?: string;
+      nightSleepManualOverride?: boolean;
       notes?: string;
     }
   ): Promise<DailyRecordBundle>;
@@ -267,6 +276,7 @@ export interface StudyHubRepository {
     profileId: string,
     input: DailyBatchUpdateInput
   ): Promise<DailyRecordBundle>;
+  getSleepAnalyticsRecords(profileId: string): Promise<SleepAnalyticsDayInput[]>;
 
   // Study Sessions (Timer & History)
   listStudySessions(profileId: string): Promise<StudySessionRecord[]>;

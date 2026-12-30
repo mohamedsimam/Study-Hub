@@ -166,6 +166,9 @@ export interface SleepRecord {
   eveningSleepMinutes: number;
   nightSleepMinutes: number;
   sleepingTime: string;
+  eveningSleepStart?: string;
+  eveningSleepEnd?: string;
+  nightSleepManualOverride?: boolean;
   notes: string;
 }
 
@@ -173,6 +176,8 @@ export interface DailyRecordBundle {
   id: string;
   recordDate: string;
   notes: string;
+  isSaved?: boolean;
+  previousDaySleepingTime?: string;
   activities: DailyActivityEntryRecord[];
   manualStudyEntries: DailyStudyEntryRecord[];
   timerSecondsBySubjectCategory: Record<string, Record<StudyCategory, number>>;

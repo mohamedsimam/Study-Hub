@@ -22,11 +22,21 @@ export async function GET(req: Request) {
     const weekDates = getWeekDatesMondayFirst(weekAnchor);
 
     const repo = getRepository();
-    const [daily, weekly, workspace] = await Promise.all([
-      repo.getDailyRecord(profileId, date),
-      repo.getWeeklyRecords(profileId, weekDates),
-      repo.getAcademicWorkspace(profileId),
+    const datesToFetch = weekDates.includes(date)
+      ? weekDates
+      : [date, ...weekDates];
+    const [bundles, subjects, sessions] = await Promise.all([
+      repo.getWeeklyRecords(profileId, datesToFetch),
+      repo.listSubjects(),
+      repo.listStudySessions(profileId),
     ]);
+
+    const daily =
+      bundles.find((b) => b.recordDate === date) ??
+      (await repo.getDailyRecord(profileId, date));
+    const weekly = weekDates
+      .map((d) => bundles.find((b) => b.recordDate === d))
+      .filter((b): b is NonNullable<typeof b> => Boolean(b));
 
     const manualEntries = weekly.flatMap((bundle) =>
       bundle.manualStudyEntries.map((m) => ({
@@ -38,9 +48,9 @@ export async function GET(req: Request) {
     );
 
     const studyByDate = aggregateStudyByDate({
-      sessions: workspace.studySessions,
+      sessions,
       manualDailyEntries: manualEntries,
-      subjects: workspace.subjects,
+      subjects,
     });
 
     const weeklyMetrics = computeWeeklyTrackerMetrics({
@@ -52,7 +62,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       date,
       weekAnchor,
-      subjects: workspace.subjects,
+      subjects,
       daily,
       weekly,
       weeklyMetrics,
@@ -80,6 +90,10 @@ export async function PATCH(req: Request) {
       eveningSleepMinutes?: number;
       nightSleepMinutes?: number;
       sleepingTime?: string;
+      eveningSleepStart?: string;
+      eveningSleepEnd?: string;
+      nightSleepManualOverride?: boolean;
+      isSaved?: boolean;
       activities?: Array<{
         activityKey: string;
         completed?: boolean;
@@ -94,6 +108,9 @@ export async function PATCH(req: Request) {
         eveningSleepMinutes?: number;
         nightSleepMinutes?: number;
         sleepingTime?: string;
+        eveningSleepStart?: string;
+        eveningSleepEnd?: string;
+        nightSleepManualOverride?: boolean;
       };
     };
 
@@ -107,6 +124,7 @@ export async function PATCH(req: Request) {
         activities: body.activities,
         manualStudy: body.manualStudy,
         sleep: body.sleep,
+        isSaved: body.isSaved ?? true,
         notes: body.notes,
       });
     } else if (body.type === "activity") {
@@ -136,6 +154,9 @@ export async function PATCH(req: Request) {
         eveningSleepMinutes: body.eveningSleepMinutes,
         nightSleepMinutes: body.nightSleepMinutes,
         sleepingTime: body.sleepingTime,
+        eveningSleepStart: body.eveningSleepStart,
+        eveningSleepEnd: body.eveningSleepEnd,
+        nightSleepManualOverride: body.nightSleepManualOverride,
         notes: body.notes,
       });
     } else if (body.type === "notes") {

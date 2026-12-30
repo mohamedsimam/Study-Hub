@@ -9,6 +9,7 @@ import {
   History,
   BarChart3,
   FileSpreadsheet,
+  Moon,
   TrendingUp,
   Bell,
   Settings,
@@ -92,6 +93,14 @@ export const NAV_ITEMS: NavItem[] = [
     shortLabel: "Analytics",
     href: "/analytics",
     icon: BarChart3,
+    group: "performance",
+  },
+  {
+    id: "sleep-analytics",
+    label: "Sleep Analytics",
+    shortLabel: "Sleep",
+    href: "/sleep-analytics",
+    icon: Moon,
     group: "performance",
   },
   {

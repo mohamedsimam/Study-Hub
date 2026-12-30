@@ -15,6 +15,7 @@ const APP_SHELL_ROUTES = [
   "/timer",
   "/history",
   "/analytics",
+  "/sleep-analytics",
   "/exams",
   "/exam-analytics",
   "/notifications",

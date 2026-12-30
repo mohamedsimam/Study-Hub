@@ -25,6 +25,13 @@ import type {
   DailyBatchUpdateInput,
   StudyHubRepository,
 } from "@/lib/db/repository";
+import {
+  calculateEveningSleepMinutes,
+  calculateNightSleepMinutes,
+  decodeSleepNotesWithMeta,
+  encodeSleepNotesWithMeta,
+  type SleepAnalyticsDayInput,
+} from "@/lib/sleep/calculations";
 import { getSupabaseAdminClient } from "@/lib/supabase/server";
 import type {
   ChapterLearningStatus,
@@ -534,47 +541,94 @@ async function activateDueStartTasksForProfile(
   }
 }
 
-async function ensureDailyRecordInDb(
-  profileId: string,
-  date: string
-): Promise<{
-  id: string;
-  record_date: string;
-  notes: string;
-}> {
-  const db = getSupabaseAdminClient();
-  const { data: existing } = await db
-    .from("daily_records")
-    .select("id, record_date, notes")
-    .eq("profile_id", profileId)
-    .eq("record_date", date)
-    .maybeSingle();
-
-  if (existing) return existing;
-
-  const { data: created, error } = await db
-    .from("daily_records")
-    .upsert(
-      { profile_id: profileId, record_date: date, notes: "" },
-      { onConflict: "profile_id,record_date" }
+function isMissingOptionalSleepColError(err: {
+  code?: string;
+  message?: string;
+} | null): boolean {
+  if (!err) return false;
+  const msg = err.message ?? "";
+  return (
+    err.code === "PGRST204" ||
+    err.code === "42703" ||
+    /evening_sleep_start|evening_sleep_end|night_sleep_manual_override|is_saved/i.test(
+      msg
     )
-    .select("id, record_date, notes")
-    .single();
-  if (error) throw wrapSupabaseError(error, "daily_records");
+  );
+}
 
-  const { data: settingsRow } = await db
-    .from("user_settings")
-    .select("routine_activities")
+async function markDailyRecordSavedInDb(
+  profileId: string,
+  dailyRecordId: string
+): Promise<void> {
+  const db = getSupabaseAdminClient();
+  const { error } = await db
+    .from("daily_records")
+    .update({ is_saved: true })
+    .eq("id", dailyRecordId)
+    .eq("profile_id", profileId);
+  if (error && !isMissingOptionalSleepColError(error)) {
+    throw wrapSupabaseError(error, "daily record saved flag");
+  }
+}
+
+async function ensureDailyRecordsBatchInDb(
+  profileId: string,
+  dates: string[]
+): Promise<
+  Array<{
+    id: string;
+    record_date: string;
+    notes: string;
+    is_saved?: boolean;
+  }>
+> {
+  if (dates.length === 0) return [];
+  const uniqueDates = Array.from(new Set(dates));
+  const db = getSupabaseAdminClient();
+
+  const { data: existingRows, error: fetchErr } = await db
+    .from("daily_records")
+    .select("*")
     .eq("profile_id", profileId)
-    .limit(1)
-    .maybeSingle();
+    .in("record_date", uniqueDates);
+  if (fetchErr) throw wrapSupabaseError(fetchErr, "daily_records batch fetch");
 
-  const templates =
-    (settingsRow?.routine_activities as RoutineActivityTemplate[] | undefined) ??
-    DEFAULT_ROUTINE_ACTIVITIES;
+  const byDate = new Map(
+    (existingRows ?? []).map((r) => [String(r.record_date), r])
+  );
+  const missingDates = uniqueDates.filter((d) => !byDate.has(d));
 
-  if (templates.length > 0) {
-    await db.from("daily_activity_entries").upsert(
+  if (missingDates.length > 0) {
+    const { data: insertedRows, error: insErr } = await db
+      .from("daily_records")
+      .upsert(
+        missingDates.map((d) => ({
+          profile_id: profileId,
+          record_date: d,
+          notes: "",
+        })),
+        { onConflict: "profile_id,record_date" }
+      )
+      .select("*");
+    if (insErr) throw wrapSupabaseError(insErr, "daily_records batch upsert");
+
+    const { data: settingsRow } = await db
+      .from("user_settings")
+      .select("routine_activities")
+      .eq("profile_id", profileId)
+      .limit(1)
+      .maybeSingle();
+
+    const templates =
+      (settingsRow?.routine_activities as RoutineActivityTemplate[] | undefined) ??
+      DEFAULT_ROUTINE_ACTIVITIES;
+
+    const createdList = insertedRows ?? [];
+    for (const r of createdList) {
+      byDate.set(String(r.record_date), r);
+    }
+
+    const actInserts = createdList.flatMap((created) =>
       templates.map((tpl) => ({
         profile_id: profileId,
         daily_record_id: created.id,
@@ -586,132 +640,516 @@ async function ensureDailyRecordInDb(
         actual_time: "",
         duration_minutes: null,
         notes: "",
-      })),
-      { onConflict: "daily_record_id,activity_key", ignoreDuplicates: true }
+      }))
     );
-  }
 
-  await db.from("sleep_records").upsert(
-    {
+    const sleepInserts = createdList.map((created) => ({
       profile_id: profileId,
       daily_record_id: created.id,
       evening_sleep_minutes: 0,
       night_sleep_minutes: 0,
       sleeping_time: "",
       notes: "",
+    }));
+
+    await Promise.all([
+      actInserts.length > 0
+        ? db.from("daily_activity_entries").upsert(actInserts, {
+            onConflict: "daily_record_id,activity_key",
+            ignoreDuplicates: true,
+          })
+        : Promise.resolve(),
+      sleepInserts.length > 0
+        ? db.from("sleep_records").upsert(sleepInserts, {
+            onConflict: "daily_record_id",
+            ignoreDuplicates: true,
+          })
+        : Promise.resolve(),
+    ]);
+  }
+
+  return dates
+    .map((d) => byDate.get(d))
+    .filter(
+      (
+        r
+      ): r is {
+        id: string;
+        record_date: string;
+        notes: string;
+        is_saved?: boolean;
+      } => Boolean(r)
+    );
+}
+
+async function ensureDailyRecordInDb(
+  profileId: string,
+  date: string
+): Promise<{
+  id: string;
+  record_date: string;
+  notes: string;
+  is_saved?: boolean;
+}> {
+  const rows = await ensureDailyRecordsBatchInDb(profileId, [date]);
+  if (!rows[0]) {
+    throw new Error(`Could not load daily record for ${date}.`);
+  }
+  return rows[0];
+}
+
+function parseSleepRowToDomain(
+  dailyRecordId: string,
+  sleepRow: Record<string, unknown> | null | undefined
+): { sleep: SleepRecord; metaSaved: boolean } {
+  if (!sleepRow) {
+    return {
+      sleep: {
+        id: "",
+        dailyRecordId,
+        eveningSleepMinutes: 0,
+        nightSleepMinutes: 0,
+        sleepingTime: "",
+        eveningSleepStart: "",
+        eveningSleepEnd: "",
+        nightSleepManualOverride: false,
+        notes: "",
+      },
+      metaSaved: false,
+    };
+  }
+  const { plainNotes, meta } = decodeSleepNotesWithMeta(
+    sleepRow.notes as string | undefined
+  );
+  const eveningSleepStart =
+    typeof sleepRow.evening_sleep_start === "string"
+      ? sleepRow.evening_sleep_start
+      : (meta.eveningSleepStart ?? "");
+  const eveningSleepEnd =
+    typeof sleepRow.evening_sleep_end === "string"
+      ? sleepRow.evening_sleep_end
+      : (meta.eveningSleepEnd ?? "");
+  const nightSleepManualOverride =
+    typeof sleepRow.night_sleep_manual_override === "boolean"
+      ? sleepRow.night_sleep_manual_override
+      : Boolean(meta.nightSleepManualOverride);
+
+  return {
+    sleep: {
+      id: String(sleepRow.id ?? ""),
+      dailyRecordId: String(sleepRow.daily_record_id ?? dailyRecordId),
+      eveningSleepMinutes: Number(sleepRow.evening_sleep_minutes ?? 0),
+      nightSleepMinutes: Number(sleepRow.night_sleep_minutes ?? 0),
+      sleepingTime: String(sleepRow.sleeping_time ?? ""),
+      eveningSleepStart,
+      eveningSleepEnd,
+      nightSleepManualOverride,
+      notes: plainNotes,
     },
-    { onConflict: "daily_record_id", ignoreDuplicates: true }
+    metaSaved: Boolean(meta.isSaved),
+  };
+}
+
+async function upsertSleepRecordRowInDb(
+  profileId: string,
+  dailyRecordId: string,
+  patch: {
+    eveningSleepMinutes?: number;
+    nightSleepMinutes?: number;
+    sleepingTime?: string;
+    eveningSleepStart?: string;
+    eveningSleepEnd?: string;
+    nightSleepManualOverride?: boolean;
+    notes?: string;
+    markSaved?: boolean;
+  }
+): Promise<void> {
+  const db = getSupabaseAdminClient();
+  const { data: existingRow } = await db
+    .from("sleep_records")
+    .select("*")
+    .eq("daily_record_id", dailyRecordId)
+    .eq("profile_id", profileId)
+    .maybeSingle();
+
+  const existingDomain = parseSleepRowToDomain(
+    dailyRecordId,
+    (existingRow as Record<string, unknown> | null) ?? null
   );
 
-  return created;
+  const nextStart =
+    patch.eveningSleepStart !== undefined
+      ? patch.eveningSleepStart
+      : (existingDomain.sleep.eveningSleepStart ?? "");
+  const nextEnd =
+    patch.eveningSleepEnd !== undefined
+      ? patch.eveningSleepEnd
+      : (existingDomain.sleep.eveningSleepEnd ?? "");
+  const nextManualOverride =
+    patch.nightSleepManualOverride !== undefined
+      ? patch.nightSleepManualOverride
+      : Boolean(existingDomain.sleep.nightSleepManualOverride);
+  const nextPlainNotes =
+    patch.notes !== undefined ? patch.notes : existingDomain.sleep.notes;
+  const nextMetaSaved = Boolean(patch.markSaved || existingDomain.metaSaved);
+
+  const autoEvening = calculateEveningSleepMinutes(nextStart, nextEnd);
+  let nextEveningMinutes = existingDomain.sleep.eveningSleepMinutes;
+  if (patch.eveningSleepMinutes !== undefined) {
+    nextEveningMinutes = Math.max(0, Math.round(patch.eveningSleepMinutes));
+  } else if (autoEvening !== null) {
+    nextEveningMinutes = autoEvening;
+  }
+
+  const basePayload: Record<string, unknown> = {
+    profile_id: profileId,
+    daily_record_id: dailyRecordId,
+    evening_sleep_minutes: nextEveningMinutes,
+    night_sleep_minutes:
+      patch.nightSleepMinutes !== undefined
+        ? Math.max(0, Math.round(patch.nightSleepMinutes))
+        : existingDomain.sleep.nightSleepMinutes,
+    sleeping_time:
+      patch.sleepingTime !== undefined
+        ? patch.sleepingTime
+        : existingDomain.sleep.sleepingTime,
+    notes: nextPlainNotes,
+  };
+
+  const extendedPayload: Record<string, unknown> = {
+    ...basePayload,
+    evening_sleep_start: nextStart,
+    evening_sleep_end: nextEnd,
+    night_sleep_manual_override: nextManualOverride,
+  };
+
+  const { error } = await db
+    .from("sleep_records")
+    .upsert(extendedPayload, { onConflict: "daily_record_id" });
+
+  if (!error) return;
+  if (!isMissingOptionalSleepColError(error)) {
+    throw wrapSupabaseError(error, "sleep record upsert");
+  }
+
+  // Fallback for schemas that haven't applied 005_sleep_tracking.sql yet
+  const fallbackPayload = {
+    ...basePayload,
+    notes: encodeSleepNotesWithMeta(nextPlainNotes, {
+      eveningSleepStart: nextStart,
+      eveningSleepEnd: nextEnd,
+      nightSleepManualOverride: nextManualOverride,
+      isSaved: nextMetaSaved,
+    }),
+  };
+  const { error: fbErr } = await db
+    .from("sleep_records")
+    .upsert(fallbackPayload, { onConflict: "daily_record_id" });
+  if (fbErr) throw wrapSupabaseError(fbErr, "sleep record fallback upsert");
+}
+
+async function syncOvernightSleepInDb(
+  profileId: string,
+  date: string
+): Promise<void> {
+  const db = getSupabaseAdminClient();
+  const prevDate = addDaysToDateString(date, -1);
+  const nextDate = addDaysToDateString(date, 1);
+
+  const { data: drRows } = await db
+    .from("daily_records")
+    .select("id, record_date")
+    .eq("profile_id", profileId)
+    .in("record_date", [prevDate, date, nextDate]);
+
+  if (!drRows || drRows.length === 0) return;
+  const byDate = new Map(drRows.map((r) => [String(r.record_date), r.id as string]));
+  const ids = drRows.map((r) => r.id as string);
+
+  const [{ data: sleepRows }, { data: wakeRows }] = await Promise.all([
+    db
+      .from("sleep_records")
+      .select("*")
+      .eq("profile_id", profileId)
+      .in("daily_record_id", ids),
+    db
+      .from("daily_activity_entries")
+      .select("daily_record_id, actual_time")
+      .eq("profile_id", profileId)
+      .eq("activity_key", "wake_up_time")
+      .in("daily_record_id", ids),
+  ]);
+
+  const sleepByRecordId = new Map(
+    (sleepRows ?? []).map((s) => [
+      String(s.daily_record_id),
+      parseSleepRowToDomain(
+        String(s.daily_record_id),
+        s as Record<string, unknown>
+      ).sleep,
+    ])
+  );
+  const wakeByRecordId = new Map(
+    (wakeRows ?? []).map((w) => [
+      String(w.daily_record_id),
+      String(w.actual_time ?? ""),
+    ])
+  );
+
+  const syncPair = async (bedDate: string, wakeDate: string) => {
+    const bedId = byDate.get(bedDate);
+    const wakeId = byDate.get(wakeDate);
+    if (!bedId || !wakeId) return;
+    const bedSleep = sleepByRecordId.get(bedId);
+    const wakeSleep = sleepByRecordId.get(wakeId);
+    if (wakeSleep?.nightSleepManualOverride) return;
+
+    const wakeTime = wakeByRecordId.get(wakeId) ?? "";
+    const computed = calculateNightSleepMinutes(
+      bedSleep?.sleepingTime ?? "",
+      wakeTime
+    );
+    if (computed !== null && computed !== (wakeSleep?.nightSleepMinutes ?? 0)) {
+      await upsertSleepRecordRowInDb(profileId, wakeId, {
+        nightSleepMinutes: computed,
+        nightSleepManualOverride: false,
+      });
+    }
+  };
+
+  await Promise.all([syncPair(prevDate, date), syncPair(date, nextDate)]);
+}
+
+async function buildDailyBundlesBatchFromDb(
+  profileId: string,
+  rows: Array<{
+    id: string;
+    record_date: string;
+    notes: string;
+    is_saved?: boolean;
+  }>,
+  subjects: SubjectRecord[],
+  timerSessions: StudySessionRecord[]
+): Promise<DailyRecordBundle[]> {
+  if (rows.length === 0) return [];
+  const db = getSupabaseAdminClient();
+  const recordIds = rows.map((r) => r.id);
+  const prevDates = Array.from(
+    new Set(rows.map((r) => addDaysToDateString(r.record_date, -1)))
+  );
+
+  const [
+    { data: acts, error: actsErr },
+    { data: manual, error: manualErr },
+    { data: sleepRows, error: sleepErr },
+    { data: prevRecs },
+  ] = await Promise.all([
+    db
+      .from("daily_activity_entries")
+      .select("*")
+      .eq("profile_id", profileId)
+      .in("daily_record_id", recordIds)
+      .order("sort_order", { ascending: true }),
+    db
+      .from("daily_study_entries")
+      .select("*")
+      .eq("profile_id", profileId)
+      .in("daily_record_id", recordIds),
+    db
+      .from("sleep_records")
+      .select("*")
+      .eq("profile_id", profileId)
+      .in("daily_record_id", recordIds),
+    db
+      .from("daily_records")
+      .select("id, record_date")
+      .eq("profile_id", profileId)
+      .in("record_date", prevDates),
+  ]);
+
+  if (actsErr) throw wrapSupabaseError(actsErr, "daily_activity_entries fetch");
+  if (manualErr) throw wrapSupabaseError(manualErr, "daily_study_entries fetch");
+  if (sleepErr) throw wrapSupabaseError(sleepErr, "sleep_records fetch");
+
+  // Fetch sleeping_time for previous dates (some might not be in current batch)
+  const prevIdToDate = new Map(
+    (prevRecs ?? []).map((p) => [String(p.id), String(p.record_date)])
+  );
+  const missingPrevSleepIds = (prevRecs ?? [])
+    .map((p) => String(p.id))
+    .filter((id) => !recordIds.includes(id));
+
+  const prevSleepingByDate = new Map<string, string>();
+  if (missingPrevSleepIds.length > 0) {
+    const { data: extraPrevSleeps } = await db
+      .from("sleep_records")
+      .select("daily_record_id, sleeping_time")
+      .eq("profile_id", profileId)
+      .in("daily_record_id", missingPrevSleepIds);
+    for (const s of extraPrevSleeps ?? []) {
+      const d = prevIdToDate.get(String(s.daily_record_id));
+      if (d && s.sleeping_time) {
+        prevSleepingByDate.set(d, String(s.sleeping_time));
+      }
+    }
+  }
+
+  const actsByRecordId = new Map<string, DailyActivityEntryRecord[]>();
+  for (const a of acts ?? []) {
+    const recId = String(a.daily_record_id);
+    const list = actsByRecordId.get(recId) ?? [];
+    list.push({
+      id: a.id,
+      dailyRecordId: a.daily_record_id,
+      activityKey: a.activity_key,
+      activityLabel: a.activity_label,
+      sortOrder: a.sort_order,
+      isTimeEntry: Boolean(a.is_time_entry),
+      completed: Boolean(a.completed),
+      actualTime: a.actual_time ?? "",
+      durationMinutes: a.duration_minutes ?? null,
+      notes: a.notes ?? "",
+    });
+    actsByRecordId.set(recId, list);
+  }
+
+  const manualByRecordId = new Map<string, DailyStudyEntryRecord[]>();
+  for (const m of manual ?? []) {
+    const recId = String(m.daily_record_id);
+    const list = manualByRecordId.get(recId) ?? [];
+    list.push({
+      id: m.id,
+      dailyRecordId: m.daily_record_id,
+      subjectId: m.subject_id,
+      category: m.category,
+      durationMinutes: m.duration_minutes,
+      notes: m.notes ?? "",
+    });
+    manualByRecordId.set(recId, list);
+  }
+
+  const sleepByRecordId = new Map<
+    string,
+    { sleep: SleepRecord; metaSaved: boolean }
+  >();
+  const recordDateById = new Map(rows.map((r) => [r.id, r.record_date]));
+  for (const s of sleepRows ?? []) {
+    const recId = String(s.daily_record_id);
+    const parsed = parseSleepRowToDomain(recId, s as Record<string, unknown>);
+    sleepByRecordId.set(recId, parsed);
+    const d = recordDateById.get(recId);
+    if (d && parsed.sleep.sleepingTime) {
+      prevSleepingByDate.set(d, parsed.sleep.sleepingTime);
+    }
+  }
+
+  // Pre-compute timer study breakdown ONCE across all timer sessions
+  const timerByDate = aggregateStudyByDate({
+    sessions: timerSessions.filter((s) => s.source === "timer"),
+    manualDailyEntries: [],
+    subjects,
+  });
+
+  // Also index individual session seconds per date + subject + category cleanly
+  const timerCatsByDate = new Map<
+    string,
+    Record<string, Record<StudyCategory, number>>
+  >();
+  for (const row of rows) {
+    const empty: Record<string, Record<StudyCategory, number>> = {};
+    for (const s of subjects) {
+      empty[s.id] = { mcq: 0, structure: 0, essay: 0, theory: 0 };
+    }
+    timerCatsByDate.set(row.record_date, empty);
+  }
+
+  if (timerByDate.size > 0) {
+    for (const session of timerSessions) {
+      if (session.source !== "timer") continue;
+      const single = aggregateStudyByDate({
+        sessions: [session],
+        manualDailyEntries: [],
+        subjects,
+      });
+      for (const [d, entry] of single.entries()) {
+        const target = timerCatsByDate.get(d);
+        if (target && target[session.subjectId]) {
+          target[session.subjectId][session.category] += entry.totalSeconds;
+        }
+      }
+    }
+  }
+
+  return rows.map((row) => {
+    const rowActs = actsByRecordId.get(row.id) ?? [];
+    const rowManual = manualByRecordId.get(row.id) ?? [];
+    const parsedSleep =
+      sleepByRecordId.get(row.id) ?? parseSleepRowToDomain(row.id, null);
+
+    const prevDate = addDaysToDateString(row.record_date, -1);
+    const previousDaySleepingTime = prevSleepingByDate.get(prevDate) ?? "";
+    const wakeAct = rowActs.find((a) => a.activityKey === "wake_up_time");
+    const autoNight = calculateNightSleepMinutes(
+      previousDaySleepingTime,
+      wakeAct?.actualTime ?? ""
+    );
+
+    const finalSleep: SleepRecord = {
+      ...parsedSleep.sleep,
+      nightSleepMinutes:
+        !parsedSleep.sleep.nightSleepManualOverride && autoNight !== null
+          ? autoNight
+          : parsedSleep.sleep.nightSleepMinutes,
+    };
+
+    const isSaved =
+      typeof row.is_saved === "boolean"
+        ? row.is_saved || parsedSleep.metaSaved
+        : Boolean(
+            parsedSleep.metaSaved ||
+              row.notes ||
+              finalSleep.sleepingTime ||
+              finalSleep.eveningSleepMinutes > 0 ||
+              finalSleep.nightSleepMinutes > 0 ||
+              rowManual.some((m) => m.durationMinutes > 0) ||
+              rowActs.some((a) => a.completed || Boolean(a.actualTime))
+          );
+
+    return {
+      id: row.id,
+      recordDate: row.record_date,
+      notes: row.notes ?? "",
+      isSaved,
+      previousDaySleepingTime,
+      activities: rowActs,
+      manualStudyEntries: rowManual,
+      timerSecondsBySubjectCategory: timerCatsByDate.get(row.record_date) ?? {},
+      sleep: finalSleep,
+    };
+  });
 }
 
 async function buildDailyBundleFromDb(
   profileId: string,
-  row: { id: string; record_date: string; notes: string },
+  row: { id: string; record_date: string; notes: string; is_saved?: boolean },
   subjects: SubjectRecord[],
   timerSessions: StudySessionRecord[]
 ): Promise<DailyRecordBundle> {
-  const db = getSupabaseAdminClient();
-  const [{ data: acts }, { data: manual }, { data: sleepRow }] =
-    await Promise.all([
-      db
-        .from("daily_activity_entries")
-        .select("*")
-        .eq("daily_record_id", row.id)
-        .eq("profile_id", profileId)
-        .order("sort_order", { ascending: true }),
-      db
-        .from("daily_study_entries")
-        .select("*")
-        .eq("daily_record_id", row.id)
-        .eq("profile_id", profileId),
-      db
-        .from("sleep_records")
-        .select("*")
-        .eq("daily_record_id", row.id)
-        .eq("profile_id", profileId)
-        .maybeSingle(),
-    ]);
-
-  const timerSecondsBySubjectCategory: Record<
-    string,
-    Record<StudyCategory, number>
-  > = {};
-  for (const s of subjects) {
-    timerSecondsBySubjectCategory[s.id] = {
-      mcq: 0,
-      structure: 0,
-      essay: 0,
-      theory: 0,
-    };
-  }
-
-  for (const session of timerSessions) {
-    if (session.source !== "timer") continue;
-    const map = aggregateStudyByDate({
-      sessions: [session],
-      manualDailyEntries: [],
-      subjects,
-    });
-    const entry = map.get(row.record_date);
-    if (entry && timerSecondsBySubjectCategory[session.subjectId]) {
-      timerSecondsBySubjectCategory[session.subjectId][session.category] +=
-        entry.totalSeconds;
-    }
-  }
-
-  return {
-    id: row.id,
-    recordDate: row.record_date,
-    notes: row.notes ?? "",
-    activities: (acts ?? []).map(
-      (a): DailyActivityEntryRecord => ({
-        id: a.id,
-        dailyRecordId: a.daily_record_id,
-        activityKey: a.activity_key,
-        activityLabel: a.activity_label,
-        sortOrder: a.sort_order,
-        isTimeEntry: Boolean(a.is_time_entry),
-        completed: Boolean(a.completed),
-        actualTime: a.actual_time ?? "",
-        durationMinutes: a.duration_minutes ?? null,
-        notes: a.notes ?? "",
-      })
-    ),
-    manualStudyEntries: (manual ?? []).map(
-      (m): DailyStudyEntryRecord => ({
-        id: m.id,
-        dailyRecordId: m.daily_record_id,
-        subjectId: m.subject_id,
-        category: m.category,
-        durationMinutes: m.duration_minutes,
-        notes: m.notes ?? "",
-      })
-    ),
-    timerSecondsBySubjectCategory,
-    sleep: sleepRow
-      ? ({
-          id: sleepRow.id,
-          dailyRecordId: sleepRow.daily_record_id,
-          eveningSleepMinutes: sleepRow.evening_sleep_minutes ?? 0,
-          nightSleepMinutes: sleepRow.night_sleep_minutes ?? 0,
-          sleepingTime: sleepRow.sleeping_time ?? "",
-          notes: sleepRow.notes ?? "",
-        } satisfies SleepRecord)
-      : {
-          id: "",
-          dailyRecordId: row.id,
-          eveningSleepMinutes: 0,
-          nightSleepMinutes: 0,
-          sleepingTime: "",
-          notes: "",
-        },
-  };
+  const [bundle] = await buildDailyBundlesBatchFromDb(
+    profileId,
+    [row],
+    subjects,
+    timerSessions
+  );
+  return bundle;
 }
 
 export class SupabaseStudyHubRepository implements StudyHubRepository {
   readonly mode = "supabase" as const;
+
+  async listSubjects(): Promise<SubjectRecord[]> {
+    return ensureSubjectsSeeded();
+  }
 
   async signupProfile(input: CreateProfileInput): Promise<UserProfile> {
     const normalizedEmail = input.email.trim().toLowerCase();
@@ -1938,7 +2376,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
   ): Promise<DailyRecordBundle[]> {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
-    const [{ data: subjRows }, { data: sessRows }] = await Promise.all([
+    const [rows, { data: subjRows }, { data: sessRows }] = await Promise.all([
+      ensureDailyRecordsBatchInDb(profileId, dates),
       db.from("subjects").select("*").order("sort_order", { ascending: true }),
       db
         .from("study_sessions")
@@ -1948,15 +2387,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     ]);
     const subjects = (subjRows ?? []).map(mapSubject);
     const sessions = (sessRows ?? []).map(mapStudySession);
-
-    const bundles: DailyRecordBundle[] = [];
-    for (const date of dates) {
-      const row = await ensureDailyRecordInDb(profileId, date);
-      bundles.push(
-        await buildDailyBundleFromDb(profileId, row, subjects, sessions)
-      );
-    }
-    return bundles;
+    return buildDailyBundlesBatchFromDb(profileId, rows, subjects, sessions);
   }
 
   async updateDailyActivity(
@@ -1973,11 +2404,18 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     await ensureProfileWorkspaceSeeded(profileId);
     const db = getSupabaseAdminClient();
     const row = await ensureDailyRecordInDb(profileId, input.date);
+    const settings = await this.getUserSettings(profileId);
+    const tpl = settings.routineActivities.find(
+      (r) => r.key === input.activityKey
+    );
 
     const payload: Record<string, unknown> = {
       profile_id: profileId,
       daily_record_id: row.id,
       activity_key: input.activityKey,
+      activity_label: tpl?.label ?? input.activityKey,
+      sort_order: tpl?.sortOrder ?? 99,
+      is_time_entry: tpl?.isTimeEntry ?? false,
     };
     if (input.completed !== undefined) payload.completed = input.completed;
     if (input.actualTime !== undefined) payload.actual_time = input.actualTime;
@@ -1986,27 +2424,18 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     }
     if (input.notes !== undefined) payload.notes = input.notes;
 
-    const { data: existing } = await db
+    const { error } = await db
       .from("daily_activity_entries")
-      .select("id")
-      .eq("daily_record_id", row.id)
-      .eq("profile_id", profileId)
-      .eq("activity_key", input.activityKey)
-      .maybeSingle();
+      .upsert(payload, { onConflict: "daily_record_id,activity_key" });
+    if (error) throw wrapSupabaseError(error, "daily activity upsert");
 
-    if (existing) {
-      await db
-        .from("daily_activity_entries")
-        .update(payload)
-        .eq("id", existing.id)
-        .eq("profile_id", profileId);
-    } else {
-      await db.from("daily_activity_entries").insert({
-        ...payload,
-        activity_label: input.activityKey,
-        sort_order: 99,
-      });
-    }
+    await Promise.all([
+      markDailyRecordSavedInDb(profileId, row.id),
+      upsertSleepRecordRowInDb(profileId, row.id, { markSaved: true }),
+      input.activityKey === "wake_up_time"
+        ? syncOvernightSleepInDb(profileId, input.date)
+        : Promise.resolve(),
+    ]);
 
     return this.getDailyRecord(profileId, input.date);
   }
@@ -2038,6 +2467,11 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     );
     if (error) throw wrapSupabaseError(error, "daily study upsert");
 
+    await Promise.all([
+      markDailyRecordSavedInDb(profileId, row.id),
+      upsertSleepRecordRowInDb(profileId, row.id, { markSaved: true }),
+    ]);
+
     return this.getDailyRecord(profileId, input.date);
   }
 
@@ -2048,39 +2482,24 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       eveningSleepMinutes?: number;
       nightSleepMinutes?: number;
       sleepingTime?: string;
+      eveningSleepStart?: string;
+      eveningSleepEnd?: string;
+      nightSleepManualOverride?: boolean;
       notes?: string;
     }
   ): Promise<DailyRecordBundle> {
     await ensureProfileWorkspaceSeeded(profileId);
-    const db = getSupabaseAdminClient();
     const row = await ensureDailyRecordInDb(profileId, input.date);
 
-    const payload: Record<string, unknown> = {
-      profile_id: profileId,
-      daily_record_id: row.id,
-    };
-    if (input.eveningSleepMinutes !== undefined) {
-      payload.evening_sleep_minutes = Math.max(
-        0,
-        Math.round(input.eveningSleepMinutes)
-      );
-    }
-    if (input.nightSleepMinutes !== undefined) {
-      payload.night_sleep_minutes = Math.max(
-        0,
-        Math.round(input.nightSleepMinutes)
-      );
-    }
-    if (input.sleepingTime !== undefined) {
-      payload.sleeping_time = input.sleepingTime;
-    }
-    if (input.notes !== undefined) payload.notes = input.notes;
+    await Promise.all([
+      upsertSleepRecordRowInDb(profileId, row.id, {
+        ...input,
+        markSaved: true,
+      }),
+      markDailyRecordSavedInDb(profileId, row.id),
+    ]);
 
-    const { error } = await db
-      .from("sleep_records")
-      .upsert(payload, { onConflict: "daily_record_id" });
-    if (error) throw wrapSupabaseError(error, "sleep record upsert");
-
+    await syncOvernightSleepInDb(profileId, input.date);
     return this.getDailyRecord(profileId, input.date);
   }
 
@@ -2098,6 +2517,10 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .eq("id", row.id)
       .eq("profile_id", profileId);
     if (error) throw wrapSupabaseError(error, "daily notes update");
+    await Promise.all([
+      markDailyRecordSavedInDb(profileId, row.id),
+      upsertSleepRecordRowInDb(profileId, row.id, { markSaved: true }),
+    ]);
     return this.getDailyRecord(profileId, date);
   }
 
@@ -2109,10 +2532,12 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     const db = getSupabaseAdminClient();
     const row = await ensureDailyRecordInDb(profileId, input.date);
 
+    const ops: Array<Promise<unknown>> = [];
+
     if (input.activities && input.activities.length > 0) {
       const settings = await this.getUserSettings(profileId);
       const tplMap = new Map(settings.routineActivities.map((t) => [t.key, t]));
-      for (const act of input.activities) {
+      const activityRows = input.activities.map((act) => {
         const tpl = tplMap.get(act.activityKey);
         const payload: Record<string, unknown> = {
           profile_id: profileId,
@@ -2124,15 +2549,20 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         };
         if (act.completed !== undefined) payload.completed = act.completed;
         if (act.actualTime !== undefined) payload.actual_time = act.actualTime;
-        const { error } = await db
-          .from("daily_activity_entries")
-          .upsert(payload, { onConflict: "daily_record_id,activity_key" });
-        if (error) throw wrapSupabaseError(error, "batch activity upsert");
-      }
+        return payload;
+      });
+      ops.push(
+        (async () => {
+          const { error } = await db
+            .from("daily_activity_entries")
+            .upsert(activityRows, { onConflict: "daily_record_id,activity_key" });
+          if (error) throw wrapSupabaseError(error, "batch activity upsert");
+        })()
+      );
     }
 
     if (input.manualStudy && input.manualStudy.length > 0) {
-      const rows = input.manualStudy.map((ms) => ({
+      const studyRows = input.manualStudy.map((ms) => ({
         profile_id: profileId,
         daily_record_id: row.id,
         subject_id: ms.subjectId,
@@ -2140,48 +2570,118 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         duration_minutes: Math.max(0, Math.round(ms.durationMinutes)),
         notes: "",
       }));
-      const { error } = await db
-        .from("daily_study_entries")
-        .upsert(rows, { onConflict: "daily_record_id,subject_id,category" });
-      if (error) throw wrapSupabaseError(error, "batch manual study upsert");
+      ops.push(
+        (async () => {
+          const { error } = await db
+            .from("daily_study_entries")
+            .upsert(studyRows, {
+              onConflict: "daily_record_id,subject_id,category",
+            });
+          if (error) throw wrapSupabaseError(error, "batch manual study upsert");
+        })()
+      );
     }
 
-    if (input.sleep) {
-      const sleepPayload: Record<string, unknown> = {
-        profile_id: profileId,
-        daily_record_id: row.id,
-      };
-      if (input.sleep.eveningSleepMinutes !== undefined) {
-        sleepPayload.evening_sleep_minutes = Math.max(
-          0,
-          Math.round(input.sleep.eveningSleepMinutes)
-        );
-      }
-      if (input.sleep.nightSleepMinutes !== undefined) {
-        sleepPayload.night_sleep_minutes = Math.max(
-          0,
-          Math.round(input.sleep.nightSleepMinutes)
-        );
-      }
-      if (input.sleep.sleepingTime !== undefined) {
-        sleepPayload.sleeping_time = input.sleep.sleepingTime;
-      }
-      const { error } = await db
-        .from("sleep_records")
-        .upsert(sleepPayload, { onConflict: "daily_record_id" });
-      if (error) throw wrapSupabaseError(error, "batch sleep upsert");
-    }
+    ops.push(
+      upsertSleepRecordRowInDb(profileId, row.id, {
+        ...(input.sleep ?? {}),
+        markSaved: input.isSaved ?? true,
+      })
+    );
 
     if (input.notes !== undefined) {
-      const { error } = await db
-        .from("daily_records")
-        .update({ notes: input.notes })
-        .eq("id", row.id)
-        .eq("profile_id", profileId);
-      if (error) throw wrapSupabaseError(error, "batch daily notes update");
+      ops.push(
+        (async () => {
+          const { error } = await db
+            .from("daily_records")
+            .update({ notes: input.notes })
+            .eq("id", row.id)
+            .eq("profile_id", profileId);
+          if (error) throw wrapSupabaseError(error, "batch daily notes update");
+        })()
+      );
     }
 
+    ops.push(markDailyRecordSavedInDb(profileId, row.id));
+    await Promise.all(ops);
+    await syncOvernightSleepInDb(profileId, input.date);
     return this.getDailyRecord(profileId, input.date);
+  }
+
+  async getSleepAnalyticsRecords(
+    profileId: string
+  ): Promise<SleepAnalyticsDayInput[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
+    const db = getSupabaseAdminClient();
+    const [
+      { data: records, error: recErr },
+      { data: wakeActs, error: actErr },
+      { data: sleepRows, error: sleepErr },
+    ] = await Promise.all([
+      db
+        .from("daily_records")
+        .select("id, record_date")
+        .eq("profile_id", profileId)
+        .order("record_date", { ascending: true }),
+      db
+        .from("daily_activity_entries")
+        .select("daily_record_id, actual_time")
+        .eq("profile_id", profileId)
+        .eq("activity_key", "wake_up_time"),
+      db.from("sleep_records").select("*").eq("profile_id", profileId),
+    ]);
+
+    if (recErr) throw wrapSupabaseError(recErr, "sleep analytics records");
+    if (actErr) throw wrapSupabaseError(actErr, "sleep analytics wake times");
+    if (sleepErr) throw wrapSupabaseError(sleepErr, "sleep analytics sleeps");
+
+    const wakeByRecordId = new Map(
+      (wakeActs ?? []).map((w) => [
+        String(w.daily_record_id),
+        String(w.actual_time ?? ""),
+      ])
+    );
+    const sleepByRecordId = new Map(
+      (sleepRows ?? []).map((s) => [
+        String(s.daily_record_id),
+        parseSleepRowToDomain(
+          String(s.daily_record_id),
+          s as Record<string, unknown>
+        ).sleep,
+      ])
+    );
+    const sleepTimeByDate = new Map<string, string>();
+    for (const rec of records ?? []) {
+      const s = sleepByRecordId.get(String(rec.id));
+      if (s?.sleepingTime) {
+        sleepTimeByDate.set(String(rec.record_date), s.sleepingTime);
+      }
+    }
+
+    return (records ?? []).map((rec) => {
+      const recId = String(rec.id);
+      const recordDate = String(rec.record_date);
+      const s = sleepByRecordId.get(recId);
+      const wakeUpTime = wakeByRecordId.get(recId) ?? "";
+      const prevSleeping =
+        sleepTimeByDate.get(addDaysToDateString(recordDate, -1)) ?? "";
+      const autoNight = calculateNightSleepMinutes(prevSleeping, wakeUpTime);
+      const nightSleepMinutes =
+        !s?.nightSleepManualOverride && autoNight !== null
+          ? autoNight
+          : (s?.nightSleepMinutes ?? 0);
+
+      return {
+        recordDate,
+        wakeUpTime,
+        sleepingTime: s?.sleepingTime ?? "",
+        nightSleepMinutes,
+        eveningSleepMinutes: s?.eveningSleepMinutes ?? 0,
+        eveningSleepStart: s?.eveningSleepStart ?? "",
+        eveningSleepEnd: s?.eveningSleepEnd ?? "",
+        nightSleepManualOverride: Boolean(s?.nightSleepManualOverride),
+      };
+    });
   }
 
   async listStudySessions(profileId: string): Promise<StudySessionRecord[]> {

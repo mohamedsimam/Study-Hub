@@ -42,6 +42,12 @@ import {
   readPendingStudySessions,
   saveStudySessionsWithOfflineFallback,
 } from "@/lib/offline/sync";
+import {
+  calculateEveningSleepMinutes,
+  calculateNightSleepMinutes,
+  classifySleepMinutes,
+  computeSleepAnalytics,
+} from "@/lib/sleep/calculations";
 import { LocalStudyHubRepository } from "@/lib/db/local-store";
 
 async function createSampleProfile(
@@ -1273,5 +1279,139 @@ describe("Offline Full-App Bridge & Stopwatch Lap Persistence", () => {
     expect(syncedCalls[2].body?.chapterId).toBe("srv-chap-88");
     expect(tempTask.id).toBeTruthy();
     expect(syncedCalls.every((c) => c.direct === "1")).toBe(true);
+  });
+});
+
+describe("Sleep Auto-Calculation, Daily Saved State & Sleep Analytics (6h Target)", () => {
+  const sleepDataFile = path.join(
+    process.cwd(),
+    "data",
+    "study-hub-sleep-test.json"
+  );
+
+  beforeEach(async () => {
+    process.env.STUDY_HUB_DATA_FILE = sleepDataFile;
+    await fs.rm(sleepDataFile, { force: true });
+  });
+
+  afterAll(async () => {
+    delete process.env.STUDY_HUB_DATA_FILE;
+    await fs.rm(sleepDataFile, { force: true });
+  });
+
+  it("calculates night sleep across midnight and post-midnight bedtimes plus evening sleep span", () => {
+    expect(calculateNightSleepMinutes("23:00", "05:00")).toBe(360);
+    expect(calculateNightSleepMinutes("22:30", "05:15")).toBe(405);
+    expect(calculateNightSleepMinutes("00:30", "05:30")).toBe(300);
+    expect(calculateNightSleepMinutes("23:00", "")).toBeNull();
+    expect(calculateEveningSleepMinutes("14:15", "15:00")).toBe(45);
+    expect(classifySleepMinutes(360)).toBe("optimal");
+    expect(classifySleepMinutes(361)).toBe("harm_excess");
+    expect(classifySleepMinutes(359)).toBe("deficit");
+    expect(classifySleepMinutes(0)).toBe("unlogged");
+  });
+
+  it("auto-saves night sleep under tomorrow's record, respects manual override, and computes 6h sleep analytics", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "sleep01");
+
+    // Day 1: fresh record is initially not saved
+    const day1Fresh = await repo.getDailyRecord(user.id, "2026-12-28");
+    expect(day1Fresh.isSaved).toBe(false);
+
+    // Save Day 1 bedtime at 23:00 + activity ticks
+    const day1Saved = await repo.saveDailyRecordBatch(user.id, {
+      date: "2026-12-28",
+      isSaved: true,
+      activities: [
+        { activityKey: "subah", completed: true, actualTime: "05:10" },
+        { activityKey: "luhar", completed: false, actualTime: "" },
+      ],
+      sleep: {
+        sleepingTime: "23:00",
+        eveningSleepStart: "14:30",
+        eveningSleepEnd: "15:00",
+      },
+    });
+    expect(day1Saved.isSaved).toBe(true);
+    expect(
+      day1Saved.activities.find((a) => a.activityKey === "subah")?.completed
+    ).toBe(true);
+    expect(
+      day1Saved.activities.find((a) => a.activityKey === "subah")?.actualTime
+    ).toBe("05:10");
+    expect(day1Saved.sleep.eveningSleepMinutes).toBe(30);
+    expect(day1Saved.sleep.eveningSleepStart).toBe("14:30");
+    expect(day1Saved.sleep.eveningSleepEnd).toBe("15:00");
+
+    // Day 2: entering wake_up_time 05:00 automatically calculates Day 2 nightSleep = 360 min (6h)
+    const day2Saved = await repo.updateDailyActivity(user.id, {
+      date: "2026-12-29",
+      activityKey: "wake_up_time",
+      actualTime: "05:00",
+    });
+    expect(day2Saved.previousDaySleepingTime).toBe("23:00");
+    expect(day2Saved.sleep.nightSleepMinutes).toBe(360);
+
+    // Updating Day 1's sleepingTime later to 22:30 automatically updates Day 2's night sleep to 390 min!
+    await repo.updateDailySleep(user.id, {
+      date: "2026-12-28",
+      sleepingTime: "22:30",
+    });
+    const day2Refreshed = await repo.getDailyRecord(user.id, "2026-12-29");
+    expect(day2Refreshed.sleep.nightSleepMinutes).toBe(390);
+
+    // Manual override on Day 2 prevents auto recalculation until reset
+    await repo.updateDailySleep(user.id, {
+      date: "2026-12-29",
+      nightSleepMinutes: 330,
+      nightSleepManualOverride: true,
+    });
+    await repo.updateDailySleep(user.id, {
+      date: "2026-12-28",
+      sleepingTime: "23:30",
+    });
+    const day2Manual = await repo.getDailyRecord(user.id, "2026-12-29");
+    expect(day2Manual.sleep.nightSleepMinutes).toBe(330);
+    expect(day2Manual.sleep.nightSleepManualOverride).toBe(true);
+
+    // Day 3: exact 6h total (315 night from 00:30->05:45 + 45 evening = 360m)
+    await repo.updateDailySleep(user.id, {
+      date: "2026-12-29",
+      sleepingTime: "00:30",
+    });
+    await repo.saveDailyRecordBatch(user.id, {
+      date: "2026-12-30",
+      isSaved: true,
+      activities: [
+        { activityKey: "wake_up_time", completed: true, actualTime: "05:45" },
+      ],
+      sleep: {
+        eveningSleepStart: "15:00",
+        eveningSleepEnd: "15:45",
+        nightSleepManualOverride: false,
+      },
+    });
+    const day3 = await repo.getDailyRecord(user.id, "2026-12-30");
+    expect(day3.sleep.nightSleepMinutes).toBe(315);
+    expect(day3.sleep.eveningSleepMinutes).toBe(45);
+
+    const records = await repo.getSleepAnalyticsRecords(user.id);
+    const summary = computeSleepAnalytics({
+      allRecords: records,
+      startDate: "2026-12-28",
+      endDate: "2026-12-30",
+      todayDate: "2026-12-30",
+    });
+
+    expect(summary.loggedDaysCount).toBe(3);
+    // Day 28: 30m (deficit), Day 29: 330m (deficit), Day 30: 360m (optimal)
+    expect(summary.optimalDaysCount).toBe(1);
+    expect(summary.deficitDaysCount).toBe(2);
+    expect(summary.harmExcessDaysCount).toBe(0);
+    // Bedtimes 23:30 (23.5h) & 00:30 (24.5h) -> circular average = 00:00!
+    expect(summary.averageBedtime).toBe("00:00");
+    // Wake times 05:00 (300m) & 05:45 (345m) -> 322.5m rounded = 323m = 05:23
+    expect(summary.averageWakeTime).toBe("05:23");
   });
 });

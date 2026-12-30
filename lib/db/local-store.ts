@@ -24,6 +24,11 @@ import {
   toColomboDateString,
 } from "@/lib/date/colombo";
 import {
+  calculateEveningSleepMinutes,
+  calculateNightSleepMinutes,
+  type SleepAnalyticsDayInput,
+} from "@/lib/sleep/calculations";
+import {
   getMissingDatabaseMessage,
   isReadOnlyServerlessRuntime,
 } from "@/lib/supabase/server";
@@ -77,6 +82,7 @@ interface LocalDailyRecordRow {
   profileId: string;
   recordDate: string;
   notes: string;
+  isSaved?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -654,11 +660,61 @@ function ensureDailyRecordRow(
       eveningSleepMinutes: 0,
       nightSleepMinutes: 0,
       sleepingTime: "",
+      eveningSleepStart: "",
+      eveningSleepEnd: "",
+      nightSleepManualOverride: false,
       notes: "",
     });
   }
 
   return row;
+}
+
+function getSleepRecordForDaily(
+  state: LocalDatabaseState,
+  profileId: string,
+  dailyRecordId: string
+): WithProfile<SleepRecord> | undefined {
+  return state.sleepRecords.find(
+    (s) => s.profileId === profileId && s.dailyRecordId === dailyRecordId
+  );
+}
+
+function syncOvernightSleepInLocalState(
+  state: LocalDatabaseState,
+  profileId: string,
+  date: string
+): void {
+  const applyForPair = (bedDate: string, wakeDate: string) => {
+    const bedRow = state.dailyRecords.find(
+      (r) => r.profileId === profileId && r.recordDate === bedDate
+    );
+    const wakeRow = state.dailyRecords.find(
+      (r) => r.profileId === profileId && r.recordDate === wakeDate
+    );
+    if (!bedRow || !wakeRow) return;
+
+    const bedSleep = getSleepRecordForDaily(state, profileId, bedRow.id);
+    const wakeAct = state.dailyActivities.find(
+      (a) =>
+        a.profileId === profileId &&
+        a.dailyRecordId === wakeRow.id &&
+        a.activityKey === "wake_up_time"
+    );
+    const wakeSleep = getSleepRecordForDaily(state, profileId, wakeRow.id);
+    if (!wakeSleep || wakeSleep.nightSleepManualOverride) return;
+
+    const computed = calculateNightSleepMinutes(
+      bedSleep?.sleepingTime ?? "",
+      wakeAct?.actualTime ?? ""
+    );
+    if (computed !== null) {
+      wakeSleep.nightSleepMinutes = computed;
+    }
+  };
+
+  applyForPair(addDaysToDateString(date, -1), date);
+  applyForPair(date, addDaysToDateString(date, 1));
 }
 
 function buildDailyBundle(
@@ -674,17 +730,57 @@ function buildDailyBundle(
     (e) => e.profileId === profileId && e.dailyRecordId === row.id
   );
 
-  const sleep =
-    state.sleepRecords.find(
-      (s) => s.profileId === profileId && s.dailyRecordId === row.id
-    ) ?? {
+  const rawSleep =
+    getSleepRecordForDaily(state, profileId, row.id) ?? {
       id: crypto.randomUUID(),
       dailyRecordId: row.id,
       eveningSleepMinutes: 0,
       nightSleepMinutes: 0,
       sleepingTime: "",
+      eveningSleepStart: "",
+      eveningSleepEnd: "",
+      nightSleepManualOverride: false,
       notes: "",
     };
+
+  const prevDate = addDaysToDateString(row.recordDate, -1);
+  const prevRow = state.dailyRecords.find(
+    (r) => r.profileId === profileId && r.recordDate === prevDate
+  );
+  const prevSleep = prevRow
+    ? getSleepRecordForDaily(state, profileId, prevRow.id)
+    : undefined;
+  const previousDaySleepingTime = prevSleep?.sleepingTime ?? "";
+
+  const wakeAct = activities.find((a) => a.activityKey === "wake_up_time");
+  const autoNight = calculateNightSleepMinutes(
+    previousDaySleepingTime,
+    wakeAct?.actualTime ?? ""
+  );
+  const nightSleepMinutes =
+    !rawSleep.nightSleepManualOverride && autoNight !== null
+      ? autoNight
+      : rawSleep.nightSleepMinutes;
+
+  const sleep: SleepRecord = {
+    ...rawSleep,
+    nightSleepMinutes,
+    eveningSleepStart: rawSleep.eveningSleepStart ?? "",
+    eveningSleepEnd: rawSleep.eveningSleepEnd ?? "",
+    nightSleepManualOverride: Boolean(rawSleep.nightSleepManualOverride),
+  };
+
+  const isSaved =
+    row.isSaved !== undefined
+      ? Boolean(row.isSaved)
+      : Boolean(
+          row.notes ||
+            sleep.sleepingTime ||
+            sleep.eveningSleepMinutes > 0 ||
+            sleep.nightSleepMinutes > 0 ||
+            manualStudyEntries.some((m) => m.durationMinutes > 0) ||
+            activities.some((a) => a.completed || Boolean(a.actualTime))
+        );
 
   const timerSecondsBySubjectCategory: Record<
     string,
@@ -718,6 +814,8 @@ function buildDailyBundle(
     id: row.id,
     recordDate: row.recordDate,
     notes: row.notes,
+    isSaved,
+    previousDaySleepingTime,
     activities,
     manualStudyEntries,
     timerSecondsBySubjectCategory,
@@ -727,6 +825,11 @@ function buildDailyBundle(
 
 export class LocalStudyHubRepository implements StudyHubRepository {
   readonly mode = "local" as const;
+
+  async listSubjects(): Promise<SubjectRecord[]> {
+    const state = await readState();
+    return [...state.subjects].sort((a, b) => a.sortOrder - b.sortOrder);
+  }
 
   async signupProfile(input: CreateProfileInput): Promise<UserProfile> {
     const normalizedEmail = input.email.trim().toLowerCase();
@@ -1810,7 +1913,11 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         entry.durationMinutes = input.durationMinutes;
       }
       if (input.notes !== undefined) entry.notes = input.notes;
+      row.isSaved = true;
       row.updatedAt = new Date().toISOString();
+      if (input.activityKey === "wake_up_time") {
+        syncOvernightSleepInLocalState(state, profileId, input.date);
+      }
 
       return buildDailyBundle(state, profileId, row);
     });
@@ -1850,6 +1957,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         entry.durationMinutes = Math.max(0, Math.round(input.durationMinutes));
         if (input.notes !== undefined) entry.notes = input.notes;
       }
+      row.isSaved = true;
       row.updatedAt = new Date().toISOString();
       return buildDailyBundle(state, profileId, row);
     });
@@ -1862,6 +1970,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       eveningSleepMinutes?: number;
       nightSleepMinutes?: number;
       sleepingTime?: string;
+      eveningSleepStart?: string;
+      eveningSleepEnd?: string;
+      nightSleepManualOverride?: boolean;
       notes?: string;
     }
   ): Promise<DailyRecordBundle> {
@@ -1878,15 +1989,33 @@ export class LocalStudyHubRepository implements StudyHubRepository {
           eveningSleepMinutes: 0,
           nightSleepMinutes: 0,
           sleepingTime: "",
+          eveningSleepStart: "",
+          eveningSleepEnd: "",
+          nightSleepManualOverride: false,
           notes: "",
         };
         state.sleepRecords.push(sleep);
       }
+      if (input.eveningSleepStart !== undefined) {
+        sleep.eveningSleepStart = input.eveningSleepStart;
+      }
+      if (input.eveningSleepEnd !== undefined) {
+        sleep.eveningSleepEnd = input.eveningSleepEnd;
+      }
+      const autoEvening = calculateEveningSleepMinutes(
+        sleep.eveningSleepStart,
+        sleep.eveningSleepEnd
+      );
       if (input.eveningSleepMinutes !== undefined) {
         sleep.eveningSleepMinutes = Math.max(
           0,
           Math.round(input.eveningSleepMinutes)
         );
+      } else if (autoEvening !== null) {
+        sleep.eveningSleepMinutes = autoEvening;
+      }
+      if (input.nightSleepManualOverride !== undefined) {
+        sleep.nightSleepManualOverride = input.nightSleepManualOverride;
       }
       if (input.nightSleepMinutes !== undefined) {
         sleep.nightSleepMinutes = Math.max(
@@ -1900,7 +2029,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       if (input.notes !== undefined) {
         sleep.notes = input.notes;
       }
+      row.isSaved = true;
       row.updatedAt = new Date().toISOString();
+      syncOvernightSleepInLocalState(state, profileId, input.date);
       return buildDailyBundle(state, profileId, row);
     });
   }
@@ -1913,6 +2044,7 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     return mutateState((state) => {
       const row = ensureDailyRecordRow(state, profileId, date);
       row.notes = notes;
+      row.isSaved = true;
       row.updatedAt = new Date().toISOString();
       return buildDailyBundle(state, profileId, row);
     });
@@ -1992,15 +2124,33 @@ export class LocalStudyHubRepository implements StudyHubRepository {
             eveningSleepMinutes: 0,
             nightSleepMinutes: 0,
             sleepingTime: "",
+            eveningSleepStart: "",
+            eveningSleepEnd: "",
+            nightSleepManualOverride: false,
             notes: "",
           };
           state.sleepRecords.push(sleep);
         }
+        if (input.sleep.eveningSleepStart !== undefined) {
+          sleep.eveningSleepStart = input.sleep.eveningSleepStart;
+        }
+        if (input.sleep.eveningSleepEnd !== undefined) {
+          sleep.eveningSleepEnd = input.sleep.eveningSleepEnd;
+        }
+        const autoEvening = calculateEveningSleepMinutes(
+          sleep.eveningSleepStart,
+          sleep.eveningSleepEnd
+        );
         if (input.sleep.eveningSleepMinutes !== undefined) {
           sleep.eveningSleepMinutes = Math.max(
             0,
             Math.round(input.sleep.eveningSleepMinutes)
           );
+        } else if (autoEvening !== null) {
+          sleep.eveningSleepMinutes = autoEvening;
+        }
+        if (input.sleep.nightSleepManualOverride !== undefined) {
+          sleep.nightSleepManualOverride = input.sleep.nightSleepManualOverride;
         }
         if (input.sleep.nightSleepMinutes !== undefined) {
           sleep.nightSleepMinutes = Math.max(
@@ -2016,8 +2166,56 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       if (input.notes !== undefined) {
         row.notes = input.notes;
       }
+      row.isSaved = input.isSaved ?? true;
       row.updatedAt = new Date().toISOString();
+      syncOvernightSleepInLocalState(state, profileId, input.date);
       return buildDailyBundle(state, profileId, row);
+    });
+  }
+
+  async getSleepAnalyticsRecords(
+    profileId: string
+  ): Promise<SleepAnalyticsDayInput[]> {
+    const state = await readState();
+    const records = state.dailyRecords
+      .filter((r) => r.profileId === profileId)
+      .sort((a, b) => a.recordDate.localeCompare(b.recordDate));
+    const wakeActs = new Map<string, string>();
+    for (const act of state.dailyActivities) {
+      if (act.profileId === profileId && act.activityKey === "wake_up_time") {
+        wakeActs.set(act.dailyRecordId, act.actualTime ?? "");
+      }
+    }
+    const sleeps = new Map<string, SleepRecord>();
+    for (const s of state.sleepRecords) {
+      if (s.profileId === profileId) sleeps.set(s.dailyRecordId, s);
+    }
+    const byDateSleepTime = new Map<string, string>();
+    for (const r of records) {
+      const s = sleeps.get(r.id);
+      if (s?.sleepingTime) byDateSleepTime.set(r.recordDate, s.sleepingTime);
+    }
+
+    return records.map((r) => {
+      const s = sleeps.get(r.id);
+      const wakeUpTime = wakeActs.get(r.id) ?? "";
+      const prevSleeping =
+        byDateSleepTime.get(addDaysToDateString(r.recordDate, -1)) ?? "";
+      const autoNight = calculateNightSleepMinutes(prevSleeping, wakeUpTime);
+      const nightSleepMinutes =
+        !s?.nightSleepManualOverride && autoNight !== null
+          ? autoNight
+          : (s?.nightSleepMinutes ?? 0);
+      return {
+        recordDate: r.recordDate,
+        wakeUpTime,
+        sleepingTime: s?.sleepingTime ?? "",
+        nightSleepMinutes,
+        eveningSleepMinutes: s?.eveningSleepMinutes ?? 0,
+        eveningSleepStart: s?.eveningSleepStart ?? "",
+        eveningSleepEnd: s?.eveningSleepEnd ?? "",
+        nightSleepManualOverride: Boolean(s?.nightSleepManualOverride),
+      };
     });
   }
 

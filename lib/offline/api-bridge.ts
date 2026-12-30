@@ -22,6 +22,12 @@ import {
 } from "@/lib/date/colombo";
 import type { AcademicWorkspaceData } from "@/lib/db/repository";
 import {
+  calculateEveningSleepMinutes,
+  calculateNightSleepMinutes,
+  computeSleepAnalytics,
+  type SleepAnalyticsDayInput,
+} from "@/lib/sleep/calculations";
+import {
   cacheAuthState,
   readCachedAuthState,
   readPendingStudySessions,
@@ -402,6 +408,8 @@ function createEmptyDailyBundle(
     id: dailyRecordId,
     recordDate: date,
     notes: "",
+    isSaved: false,
+    previousDaySleepingTime: "",
     activities,
     manualStudyEntries: [],
     timerSecondsBySubjectCategory,
@@ -411,6 +419,9 @@ function createEmptyDailyBundle(
       eveningSleepMinutes: 0,
       nightSleepMinutes: 0,
       sleepingTime: "",
+      eveningSleepStart: "",
+      eveningSleepEnd: "",
+      nightSleepManualOverride: false,
       notes: "",
     },
   };
@@ -828,6 +839,93 @@ function synthesizeAnalyticsResponse(
   };
 }
 
+function synthesizeSleepAnalyticsResponse(
+  urlPath: string,
+  profileId: string
+): Record<string, unknown> | null {
+  const bundles = collectCachedDailyBundles(profileId);
+  const url = new URL(urlPath, "http://localhost");
+  const today = toColomboDateString();
+  const mode = url.searchParams.get("mode") || "weekly";
+  const anchor = url.searchParams.get("anchor") || today;
+  const customStart =
+    url.searchParams.get("start") || addDaysToDateString(today, -13);
+  const customEnd = url.searchParams.get("end") || today;
+
+  const allRecords: SleepAnalyticsDayInput[] = Array.from(bundles.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([recordDate, b]) => {
+      const wakeUpTime =
+        b.activities.find((a) => a.activityKey === "wake_up_time")
+          ?.actualTime ?? "";
+      const prevSleeping =
+        bundles.get(addDaysToDateString(recordDate, -1))?.sleep?.sleepingTime ??
+        b.previousDaySleepingTime ??
+        "";
+      const autoNight = calculateNightSleepMinutes(prevSleeping, wakeUpTime);
+      const nightSleepMinutes =
+        !b.sleep.nightSleepManualOverride && autoNight !== null
+          ? autoNight
+          : b.sleep.nightSleepMinutes;
+      return {
+        recordDate,
+        wakeUpTime,
+        sleepingTime: b.sleep.sleepingTime ?? "",
+        nightSleepMinutes,
+        eveningSleepMinutes: b.sleep.eveningSleepMinutes ?? 0,
+        eveningSleepStart: b.sleep.eveningSleepStart ?? "",
+        eveningSleepEnd: b.sleep.eveningSleepEnd ?? "",
+        nightSleepManualOverride: Boolean(b.sleep.nightSleepManualOverride),
+      };
+    });
+
+  let startDate = today;
+  let endDate = today;
+  if (mode === "weekly") {
+    const weekDates = getWeekDatesMondayFirst(anchor);
+    startDate = weekDates[0];
+    endDate = weekDates[6];
+  } else if (mode === "monthly") {
+    const [y, m] = anchor.split("-").map(Number);
+    startDate = `${y}-${String(m).padStart(2, "0")}-01`;
+    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    endDate = `${y}-${String(m).padStart(2, "0")}-${String(daysInMonth).padStart(2, "0")}`;
+  } else if (mode === "yearly") {
+    const [y] = anchor.split("-").map(Number);
+    startDate = `${y}-01-01`;
+    endDate = `${y}-12-31`;
+  } else if (mode === "all") {
+    const logged = allRecords
+      .filter(
+        (r) =>
+          r.nightSleepMinutes > 0 ||
+          r.eveningSleepMinutes > 0 ||
+          Boolean(r.sleepingTime) ||
+          Boolean(r.wakeUpTime)
+      )
+      .map((r) => r.recordDate);
+    startDate = logged[0] ?? addDaysToDateString(today, -29);
+    endDate =
+      logged[logged.length - 1] && logged[logged.length - 1] > today
+        ? logged[logged.length - 1]
+        : today;
+  } else {
+    startDate = customStart <= customEnd ? customStart : customEnd;
+    endDate = customEnd >= customStart ? customEnd : customStart;
+  }
+
+  return {
+    mode,
+    today,
+    analytics: computeSleepAnalytics({
+      allRecords,
+      startDate,
+      endDate,
+      todayDate: today,
+    }),
+  };
+}
+
 function getOfflineGetFallback(
   urlPath: string,
   profileId: string
@@ -837,6 +935,11 @@ function getOfflineGetFallback(
   if (pathname === "/api/analytics") {
     // Recompute from live offline caches when possible so offline timer/manual changes reflect immediately
     const computed = synthesizeAnalyticsResponse(urlPath, profileId);
+    if (computed) return computed;
+  }
+
+  if (pathname === "/api/sleep-analytics") {
+    const computed = synthesizeSleepAnalyticsResponse(urlPath, profileId);
     if (computed) return computed;
   }
 
@@ -960,12 +1063,32 @@ function applyDailyTrackerUpdateToBundle(
     eveningSleepMinutes?: number;
     nightSleepMinutes?: number;
     sleepingTime?: string;
+    eveningSleepStart?: string;
+    eveningSleepEnd?: string;
+    nightSleepManualOverride?: boolean;
     notes?: string;
   }) => {
+    if (sleep.eveningSleepStart !== undefined) {
+      next.sleep.eveningSleepStart = String(sleep.eveningSleepStart);
+    }
+    if (sleep.eveningSleepEnd !== undefined) {
+      next.sleep.eveningSleepEnd = String(sleep.eveningSleepEnd);
+    }
+    const autoEvening = calculateEveningSleepMinutes(
+      next.sleep.eveningSleepStart,
+      next.sleep.eveningSleepEnd
+    );
     if (sleep.eveningSleepMinutes !== undefined) {
       next.sleep.eveningSleepMinutes = Math.max(
         0,
         Number(sleep.eveningSleepMinutes) || 0
+      );
+    } else if (autoEvening !== null) {
+      next.sleep.eveningSleepMinutes = autoEvening;
+    }
+    if (sleep.nightSleepManualOverride !== undefined) {
+      next.sleep.nightSleepManualOverride = Boolean(
+        sleep.nightSleepManualOverride
       );
     }
     if (sleep.nightSleepMinutes !== undefined) {
@@ -1015,6 +1138,9 @@ function applyDailyTrackerUpdateToBundle(
           eveningSleepMinutes?: number;
           nightSleepMinutes?: number;
           sleepingTime?: string;
+          eveningSleepStart?: string;
+          eveningSleepEnd?: string;
+          nightSleepManualOverride?: boolean;
         }
       );
     }
@@ -1045,10 +1171,29 @@ function applyDailyTrackerUpdateToBundle(
       eveningSleepMinutes: body.eveningSleepMinutes as number | undefined,
       nightSleepMinutes: body.nightSleepMinutes as number | undefined,
       sleepingTime: body.sleepingTime as string | undefined,
+      eveningSleepStart: body.eveningSleepStart as string | undefined,
+      eveningSleepEnd: body.eveningSleepEnd as string | undefined,
+      nightSleepManualOverride: body.nightSleepManualOverride as
+        | boolean
+        | undefined,
       notes: body.notes as string | undefined,
     });
   } else if (type === "notes") {
     next.notes = String(body.notes ?? "");
+  }
+
+  next.isSaved = true;
+  if (!next.sleep.nightSleepManualOverride && next.previousDaySleepingTime) {
+    const wakeTime =
+      next.activities.find((a) => a.activityKey === "wake_up_time")
+        ?.actualTime ?? "";
+    const autoNight = calculateNightSleepMinutes(
+      next.previousDaySleepingTime,
+      wakeTime
+    );
+    if (autoNight !== null) {
+      next.sleep.nightSleepMinutes = autoNight;
+    }
   }
 
   return next;
@@ -1713,6 +1858,12 @@ function applyOptimisticMutation(
       touchedUrls.add(primaryUrl);
     }
 
+    const prevDate = addDaysToDateString(date, -1);
+    const nextDate = addDaysToDateString(date, 1);
+    const existingBundles = collectCachedDailyBundles(profileId);
+    const prevSleepingTimeFromCache =
+      existingBundles.get(prevDate)?.sleep?.sleepingTime ?? "";
+
     for (const urlPath of touchedUrls) {
       const payload = readCachedApiResponse<DailyTrackerCachePayload>(
         urlPath,
@@ -1722,8 +1873,15 @@ function applyOptimisticMutation(
       let changed = false;
       let nextDaily = payload.daily;
       if (payload.daily?.recordDate === date) {
+        const seededDaily =
+          prevSleepingTimeFromCache && !payload.daily.previousDaySleepingTime
+            ? {
+                ...payload.daily,
+                previousDaySleepingTime: prevSleepingTimeFromCache,
+              }
+            : payload.daily;
         nextDaily = applyDailyTrackerUpdateToBundle(
-          payload.daily,
+          seededDaily,
           body ?? {},
           subjects
         );
@@ -1731,17 +1889,58 @@ function applyOptimisticMutation(
         changed = true;
       }
       const nextWeekly = payload.weekly.map((b) => {
-        if (b.recordDate !== date) return b;
-        changed = true;
-        const updated = applyDailyTrackerUpdateToBundle(b, body ?? {}, subjects);
-        if (!resultingBundle) resultingBundle = updated;
-        return updated;
+        if (b.recordDate === date) {
+          changed = true;
+          const seededB =
+            prevSleepingTimeFromCache && !b.previousDaySleepingTime
+              ? { ...b, previousDaySleepingTime: prevSleepingTimeFromCache }
+              : b;
+          const updated = applyDailyTrackerUpdateToBundle(
+            seededB,
+            body ?? {},
+            subjects
+          );
+          if (!resultingBundle) resultingBundle = updated;
+          return updated;
+        }
+        return b;
       });
+
+      // Propagate today's updated sleepingTime into tomorrow's cached nightSleepMinutes
+      const updatedBedtimeToday = resultingBundle?.sleep?.sleepingTime;
+      const syncTomorrow = (b: DailyRecordBundle): DailyRecordBundle => {
+        if (b.recordDate !== nextDate || updatedBedtimeToday === undefined) {
+          return b;
+        }
+        const wakeTime =
+          b.activities.find((a) => a.activityKey === "wake_up_time")
+            ?.actualTime ?? "";
+        const autoNextNight = calculateNightSleepMinutes(
+          updatedBedtimeToday,
+          wakeTime
+        );
+        changed = true;
+        return {
+          ...b,
+          previousDaySleepingTime: updatedBedtimeToday,
+          sleep: {
+            ...b.sleep,
+            nightSleepMinutes:
+              !b.sleep.nightSleepManualOverride && autoNextNight !== null
+                ? autoNextNight
+                : b.sleep.nightSleepMinutes,
+          },
+        };
+      };
+
+      const syncedDaily = syncTomorrow(nextDaily);
+      const syncedWeekly = nextWeekly.map(syncTomorrow);
+
       if (changed) {
         writeCachedApiResponse(
           urlPath,
           recomputeDailyTrackerPayload(
-            { ...payload, daily: nextDaily, weekly: nextWeekly },
+            { ...payload, daily: syncedDaily, weekly: syncedWeekly },
             sessions,
             subjects
           ),
