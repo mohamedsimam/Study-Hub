@@ -49,6 +49,8 @@ import type {
   TaskRecord,
   TermRecord,
   TimetableSessionRecord,
+  UnitPaperEntryRecord,
+  UnitPaperType,
   UserProfile,
   UserSettingsRecord,
 } from "@/types";
@@ -531,6 +533,8 @@ function rebuildDashboardSnapshot(profileId: string): void {
       terms,
       subjects,
       termSubjects,
+      chapterUnits: academics.chapterUnits ?? [],
+      unitPaperEntries: academics.unitPaperEntries ?? [],
       chapters,
       categories: practiceCategories,
       tasks,
@@ -1807,6 +1811,9 @@ function applyOptimisticMutation(
           {
             ...academics,
             chapterUnits: academics.chapterUnits.filter((u) => u.id !== id),
+            unitPaperEntries: (academics.unitPaperEntries ?? []).filter(
+              (p) => p.unitId !== id
+            ),
             chapters: academics.chapters.map((c) =>
               c.unitId === id ? { ...c, unitId: null } : c
             ),
@@ -1816,6 +1823,78 @@ function applyOptimisticMutation(
       }
       return { status: 200, data: { deleted: true } };
     }
+  }
+
+  // 3b. /api/unit-papers
+  if (pathname === "/api/unit-papers" && (method === "PUT" || method === "PATCH")) {
+    const incoming = Array.isArray(body?.entries)
+      ? (body.entries as Array<Record<string, unknown>>)
+      : body?.unitId
+        ? [body as Record<string, unknown>]
+        : [];
+    const saved: UnitPaperEntryRecord[] = [];
+    if (academics) {
+      const nextEntries = [...(academics.unitPaperEntries ?? [])];
+      for (const rawItem of incoming) {
+        const unitId = String(rawItem.unitId ?? "");
+        const paperType = rawItem.paperType as UnitPaperType;
+        const rowIndex = Number(rawItem.rowIndex ?? 0);
+        if (!unitId || !paperType || rowIndex < 1 || rowIndex > 20) continue;
+        const idx = nextEntries.findIndex(
+          (e) =>
+            e.unitId === unitId &&
+            e.paperType === paperType &&
+            e.rowIndex === rowIndex
+        );
+        const prev = idx >= 0 ? nextEntries[idx] : null;
+        const updated: UnitPaperEntryRecord = {
+          id: prev?.id ?? newClientUuid(),
+          unitId,
+          paperType,
+          rowIndex,
+          paperYear:
+            rawItem.paperYear !== undefined
+              ? String(rawItem.paperYear)
+              : (prev?.paperYear ?? ""),
+          mcqDone:
+            rawItem.mcqDone !== undefined
+              ? Boolean(rawItem.mcqDone)
+              : (prev?.mcqDone ?? false),
+          mcqNumber:
+            rawItem.mcqNumber !== undefined
+              ? String(rawItem.mcqNumber)
+              : (prev?.mcqNumber ?? ""),
+          mcqNote:
+            rawItem.mcqNote !== undefined
+              ? String(rawItem.mcqNote)
+              : (prev?.mcqNote ?? ""),
+          structureDone:
+            rawItem.structureDone !== undefined
+              ? Boolean(rawItem.structureDone)
+              : (prev?.structureDone ?? false),
+          essayDone:
+            rawItem.essayDone !== undefined
+              ? Boolean(rawItem.essayDone)
+              : (prev?.essayDone ?? false),
+          notes:
+            rawItem.notes !== undefined
+              ? String(rawItem.notes)
+              : (prev?.notes ?? ""),
+          createdAt: prev?.createdAt ?? nowIso,
+          updatedAt: nowIso,
+        };
+        if (idx >= 0) nextEntries[idx] = updated;
+        else nextEntries.push(updated);
+        saved.push(updated);
+      }
+      writeCachedApiResponse(
+        "/api/academics",
+        { ...academics, unitPaperEntries: nextEntries },
+        profileId
+      );
+      rebuildDashboardSnapshot(profileId);
+    }
+    return { status: 200, data: { entries: saved } };
   }
 
   // 4. /api/practice-categories & /api/practice-categories/[id]

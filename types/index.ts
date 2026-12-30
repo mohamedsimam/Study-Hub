@@ -7,6 +7,7 @@ export type StudyCategory = "mcq" | "structure" | "essay" | "theory";
 export type SectionKey = "main" | "pure-mathematics" | "applied-mathematics";
 export type ChapterLearningStatus = "not_started" | "in_progress" | "completed";
 export type RevisionStage = 1 | 2 | 3;
+export type UnitPaperType = "past_paper" | "term_paper";
 export type TimetableActivityType =
   | "study"
   | "school"
@@ -59,6 +60,22 @@ export interface ChapterUnitRecord {
   name: string;
   notes: string;
   sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnitPaperEntryRecord {
+  id: string;
+  unitId: string;
+  paperType: UnitPaperType;
+  rowIndex: number; // 1..20 for past_paper, 1..3 for term_paper
+  paperYear: string;
+  mcqDone: boolean;
+  mcqNumber: string;
+  mcqNote: string;
+  structureDone: boolean;
+  essayDone: boolean;
+  notes: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -236,6 +253,8 @@ export interface TermSummary {
   targetEndDate: string | null;
   activatedAt: string | null;
   progressPercent: number;
+  pastPaperProgressPercent: number;
+  termPaperProgressPercent: number;
   chapterCount: number;
   totalTasks: number;
   completedTasks: number;

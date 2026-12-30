@@ -493,8 +493,35 @@ export function HomeDashboard() {
                   <span className="text-sm font-semibold">{term.name}</span>
                   <TermStatusBadge status={term.status} />
                 </div>
-                <div className="mt-3">
-                  <ProgressBar value={term.progressPercent} showLabel />
+                <div className="mt-3 space-y-2">
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Term Done
+                    </div>
+                    <ProgressBar value={term.progressPercent} showLabel />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Past Papers
+                    </div>
+                    <ProgressBar
+                      value={term.pastPaperProgressPercent ?? 0}
+                      colorHex="#8b5cf6"
+                      heightClass="h-1.5"
+                      showLabel
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Term Papers
+                    </div>
+                    <ProgressBar
+                      value={term.termPaperProgressPercent ?? 0}
+                      colorHex="#10b981"
+                      heightClass="h-1.5"
+                      showLabel
+                    />
+                  </div>
                 </div>
                 <div className="mt-3 grid grid-cols-3 gap-2 text-xs text-[var(--text-secondary)]">
                   <div>

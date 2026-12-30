@@ -67,6 +67,8 @@ import type {
   TermSubjectRecord,
   TimetableActivityType,
   TimetableSessionRecord,
+  UnitPaperEntryRecord,
+  UnitPaperType,
   UpdateProfileInput,
   UserProfile,
   UserSettingsRecord,
@@ -102,6 +104,7 @@ interface LocalDatabaseState {
   termSubjects: Array<WithProfile<TermSubjectRecord>>;
   practiceCategories: Array<WithProfile<PracticeCategoryRecord>>;
   chapterUnits: Array<WithProfile<ChapterUnitRecord>>;
+  unitPaperEntries: Array<WithProfile<UnitPaperEntryRecord>>;
   chapters: Array<WithProfile<ChapterRecord>>;
   tasks: Array<WithProfile<TaskRecord>>;
   timetableSessions: Array<WithProfile<TimetableSessionRecord>>;
@@ -178,6 +181,7 @@ function createEmptyState(): LocalDatabaseState {
     termSubjects: [],
     practiceCategories: [],
     chapterUnits: [],
+    unitPaperEntries: [],
     chapters: [],
     tasks: [],
     timetableSessions: [],
@@ -318,6 +322,9 @@ function normalizeState(raw: Partial<LocalDatabaseState>): LocalDatabaseState {
       ? raw.practiceCategories
       : [],
     chapterUnits: Array.isArray(raw.chapterUnits) ? raw.chapterUnits : [],
+    unitPaperEntries: Array.isArray(raw.unitPaperEntries)
+      ? raw.unitPaperEntries
+      : [],
     chapters: Array.isArray(raw.chapters)
       ? raw.chapters.map((c) => ({
           ...c,
@@ -961,6 +968,10 @@ export class LocalStudyHubRepository implements StudyHubRepository {
     const pCats = state.practiceCategories.filter(
       (c) => c.profileId === profileId
     );
+    const pUnits = state.chapterUnits.filter((u) => u.profileId === profileId);
+    const pUnitPapers = state.unitPaperEntries.filter(
+      (p) => p.profileId === profileId
+    );
     const pChapters = state.chapters.filter((c) => c.profileId === profileId);
     const pTasks = state.tasks.filter((t) => t.profileId === profileId);
     const pSessions = state.studySessions.filter(
@@ -1033,6 +1044,8 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       terms: pTerms,
       subjects: state.subjects,
       termSubjects: pTermSubjects,
+      chapterUnits: pUnits,
+      unitPaperEntries: pUnitPapers,
       chapters: pChapters,
       categories: pCats,
       tasks: pTasks,
@@ -1090,6 +1103,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       chapterUnits: state.chapterUnits
         .filter((u) => u.profileId === profileId)
         .sort((a, b) => a.sortOrder - b.sortOrder),
+      unitPaperEntries: state.unitPaperEntries
+        .filter((p) => p.profileId === profileId)
+        .sort((a, b) => a.rowIndex - b.rowIndex),
       chapters: state.chapters
         .filter((c) => c.profileId === profileId)
         .sort((a, b) => a.sortOrder - b.sortOrder),
@@ -1317,6 +1333,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
       state.chapterUnits = state.chapterUnits.filter(
         (u) => !(u.id === id && u.profileId === profileId)
       );
+      state.unitPaperEntries = state.unitPaperEntries.filter(
+        (p) => !(p.unitId === id && p.profileId === profileId)
+      );
       const removedChapterIds = new Set(
         state.chapters
           .filter((c) => c.profileId === profileId && c.unitId === id)
@@ -1351,6 +1370,69 @@ export class LocalStudyHubRepository implements StudyHubRepository {
           task.revisionStage = null;
         }
       }
+    });
+  }
+
+  async upsertUnitPaperEntries(
+    profileId: string,
+    entries: Array<{
+      unitId: string;
+      paperType: UnitPaperType;
+      rowIndex: number;
+      paperYear?: string;
+      mcqDone?: boolean;
+      mcqNumber?: string;
+      mcqNote?: string;
+      structureDone?: boolean;
+      essayDone?: boolean;
+      notes?: string;
+    }>
+  ): Promise<UnitPaperEntryRecord[]> {
+    return mutateState((state) => {
+      const now = new Date().toISOString();
+      const saved: UnitPaperEntryRecord[] = [];
+      for (const item of entries) {
+        if (!item.unitId || item.rowIndex < 1 || item.rowIndex > 20) continue;
+        let record = state.unitPaperEntries.find(
+          (p) =>
+            p.profileId === profileId &&
+            p.unitId === item.unitId &&
+            p.paperType === item.paperType &&
+            p.rowIndex === item.rowIndex
+        );
+        if (!record) {
+          record = {
+            id: crypto.randomUUID(),
+            profileId,
+            unitId: item.unitId,
+            paperType: item.paperType,
+            rowIndex: item.rowIndex,
+            paperYear: item.paperYear ?? "",
+            mcqDone: Boolean(item.mcqDone),
+            mcqNumber: item.mcqNumber ?? "",
+            mcqNote: item.mcqNote ?? "",
+            structureDone: Boolean(item.structureDone),
+            essayDone: Boolean(item.essayDone),
+            notes: item.notes ?? "",
+            createdAt: now,
+            updatedAt: now,
+          };
+          state.unitPaperEntries.push(record);
+        } else {
+          if (item.paperYear !== undefined) record.paperYear = item.paperYear;
+          if (item.mcqDone !== undefined) record.mcqDone = item.mcqDone;
+          if (item.mcqNumber !== undefined) record.mcqNumber = item.mcqNumber;
+          if (item.mcqNote !== undefined) record.mcqNote = item.mcqNote;
+          if (item.structureDone !== undefined) {
+            record.structureDone = item.structureDone;
+          }
+          if (item.essayDone !== undefined) record.essayDone = item.essayDone;
+          if (item.notes !== undefined) record.notes = item.notes;
+          record.updatedAt = now;
+        }
+        saved.push(record);
+      }
+      return saved;
     });
   }
 
@@ -2582,6 +2664,9 @@ export class LocalStudyHubRepository implements StudyHubRepository {
         (c) => c.profileId === profileId
       ),
       chapterUnits: state.chapterUnits.filter((u) => u.profileId === profileId),
+      unitPaperEntries: state.unitPaperEntries.filter(
+        (p) => p.profileId === profileId
+      ),
       chapters: state.chapters.filter((c) => c.profileId === profileId),
       tasks: state.tasks.filter((t) => t.profileId === profileId),
       timetableSessions: state.timetableSessions.filter(

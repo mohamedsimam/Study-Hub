@@ -9,6 +9,7 @@ import {
 import { ACTIVE_SUBJECT_SLUGS, type SubjectSlug } from "@/lib/constants/subjects";
 import type {
   ChapterRecord,
+  ChapterUnitRecord,
   DailyRecordBundle,
   ExamRecord,
   PracticeCategoryRecord,
@@ -21,7 +22,55 @@ import type {
   TermSummary,
   TimetableSessionRecord,
   TimetableSlotSummary,
+  UnitPaperEntryRecord,
+  UnitPaperType,
 } from "@/types";
+
+export const PAST_PAPER_ROW_COUNT = 20;
+export const TERM_PAPER_ROW_COUNT = 3;
+
+export function getPaperTargetRowCount(paperType: UnitPaperType): number {
+  return paperType === "past_paper"
+    ? PAST_PAPER_ROW_COUNT
+    : TERM_PAPER_ROW_COUNT;
+}
+
+function countCompletedPaperPartsForRow(entry: UnitPaperEntryRecord): number {
+  const mcqPart =
+    entry.mcqDone || entry.mcqNumber.trim().length > 0 ? 1 : 0;
+  const structPart = entry.structureDone ? 1 : 0;
+  const essayPart = entry.essayDone ? 1 : 0;
+  return mcqPart + structPart + essayPart;
+}
+
+/**
+ * Calculates Past Paper (20 years) or Term Paper (3 years) progress % across a set of units.
+ * Each row tracks 3 milestones (MCQ, Structure, Essay). Returns 0 when there are no units.
+ */
+export function calculateUnitsPaperProgress(
+  unitIds: string[],
+  entries: UnitPaperEntryRecord[],
+  paperType: UnitPaperType
+): number {
+  if (unitIds.length === 0) return 0;
+  const unitSet = new Set(unitIds);
+  const rowsPerUnit = getPaperTargetRowCount(paperType);
+  const totalParts = unitIds.length * rowsPerUnit * 3;
+  if (totalParts <= 0) return 0;
+
+  let doneParts = 0;
+  for (const entry of entries) {
+    if (
+      unitSet.has(entry.unitId) &&
+      entry.paperType === paperType &&
+      entry.rowIndex >= 1 &&
+      entry.rowIndex <= rowsPerUnit
+    ) {
+      doneParts += countCompletedPaperPartsForRow(entry);
+    }
+  }
+  return Math.min(100, Math.round((doneParts / totalParts) * 100));
+}
 
 export function emptySubjectNumbers(): Record<SubjectSlug, number> {
   return {
@@ -114,6 +163,8 @@ export function buildTermSummaries(params: {
   terms: TermRecord[];
   subjects: SubjectRecord[];
   termSubjects: TermSubjectRecord[];
+  chapterUnits?: ChapterUnitRecord[];
+  unitPaperEntries?: UnitPaperEntryRecord[];
   chapters: ChapterRecord[];
   categories: PracticeCategoryRecord[];
   tasks: TaskRecord[];
@@ -124,6 +175,8 @@ export function buildTermSummaries(params: {
     terms,
     subjects,
     termSubjects,
+    chapterUnits = [],
+    unitPaperEntries = [],
     chapters,
     categories,
     tasks,
@@ -181,6 +234,20 @@ export function buildTermSummaries(params: {
         .filter((s) => s.termId === term.id)
         .reduce((acc, s) => acc + s.activeDurationSeconds, 0);
 
+      const termUnitIds = chapterUnits
+        .filter((u) => tSubjectIds.has(u.termSubjectId))
+        .map((u) => u.id);
+      const pastPaperProgressPercent = calculateUnitsPaperProgress(
+        termUnitIds,
+        unitPaperEntries,
+        "past_paper"
+      );
+      const termPaperProgressPercent = calculateUnitsPaperProgress(
+        termUnitIds,
+        unitPaperEntries,
+        "term_paper"
+      );
+
       return {
         id: term.id,
         termNumber: term.termNumber,
@@ -192,6 +259,8 @@ export function buildTermSummaries(params: {
         targetEndDate: term.targetEndDate,
         activatedAt: term.activatedAt,
         progressPercent,
+        pastPaperProgressPercent,
+        termPaperProgressPercent,
         chapterCount: termChapters.length,
         totalTasks: termTasks.length,
         completedTasks,

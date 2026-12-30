@@ -6,6 +6,7 @@ import {
   buildTermSummaries,
   calculateChapterProgress,
   calculateExamPercentage,
+  calculateUnitsPaperProgress,
   computeDateRangeAnalytics,
   computeWeeklyTrackerMetrics,
   getCurrentAndNextTimetableSlots,
@@ -1650,5 +1651,139 @@ describe("Combined Maths Exam Option, Overall Study Analytics & Offline 3-4-7 Re
     const after3 = (await (await window.fetch("/api/tasks")).json()) as typeof seededTasks;
     expect(after3.tasks).toHaveLength(3);
     expect(after3.tasks.every((t) => t.status === "completed")).toBe(true);
+  });
+});
+
+describe("Unit Past Papers (20 Years) & Term Papers (3 Years) Progress Tracking", () => {
+  const unitPaperDataFile = path.join(
+    process.cwd(),
+    "data",
+    "study-hub-unit-papers-test.json"
+  );
+
+  beforeEach(async () => {
+    process.env.STUDY_HUB_DATA_FILE = unitPaperDataFile;
+    await fs.rm(unitPaperDataFile, { force: true });
+  });
+
+  afterAll(async () => {
+    delete process.env.STUDY_HUB_DATA_FILE;
+    await fs.rm(unitPaperDataFile, { force: true });
+  });
+
+  it("persists unit 20-year past papers and 3-year term papers and calculates term progress percentages accurately", async () => {
+    const repo = new LocalStudyHubRepository();
+    const user = await createSampleProfile(repo, "papers01");
+    const ws = await repo.getAcademicWorkspace(user.id);
+    const term1 = ws.terms.find((t) => t.termNumber === 1)!;
+    const term2 = ws.terms.find((t) => t.termNumber === 2)!;
+    const physics = ws.subjects.find((s) => s.slug === "physics")!;
+    const ts1 = ws.termSubjects.find(
+      (item) => item.termId === term1.id && item.subjectId === physics.id
+    )!;
+
+    // Without units, Term paper progress must stay 0%
+    const initialDash = await repo.getDashboardSnapshot(user.id);
+    const initialT1 = initialDash.terms.find((t) => t.id === term1.id)!;
+    expect(initialT1.pastPaperProgressPercent).toBe(0);
+    expect(initialT1.termPaperProgressPercent).toBe(0);
+
+    const unit1 = await repo.createChapterUnit(user.id, {
+      termSubjectId: ts1.id,
+      sectionKey: "main",
+      name: "Unit 01 — Mechanics",
+    });
+
+    // Save Past Paper rows (out of 20) & all 3 Term Paper rows (all 3 parts done => 100%)
+    await repo.upsertUnitPaperEntries(user.id, [
+      {
+        unitId: unit1.id,
+        paperType: "past_paper",
+        rowIndex: 1,
+        paperYear: "2024",
+        mcqDone: true,
+        mcqNumber: "1-50",
+        mcqNote: "Scored 46/50",
+        structureDone: true,
+        essayDone: true,
+        notes: "Revised Q7",
+      },
+      {
+        unitId: unit1.id,
+        paperType: "past_paper",
+        rowIndex: 20,
+        paperYear: "2005",
+        mcqNumber: "1-40",
+        mcqNote: "Need timed practice",
+        structureDone: true,
+        essayDone: false,
+        notes: "Redo Essay Q3",
+      },
+      {
+        unitId: unit1.id,
+        paperType: "term_paper",
+        rowIndex: 1,
+        paperYear: "2025 T1",
+        mcqDone: true,
+        mcqNumber: "1-25",
+        mcqNote: "Royal Term 1",
+        structureDone: true,
+        essayDone: true,
+        notes: "Full paper completed",
+      },
+      {
+        unitId: unit1.id,
+        paperType: "term_paper",
+        rowIndex: 2,
+        paperYear: "2024 T1",
+        mcqDone: true,
+        mcqNumber: "1-25",
+        structureDone: true,
+        essayDone: true,
+      },
+      {
+        unitId: unit1.id,
+        paperType: "term_paper",
+        rowIndex: 3,
+        paperYear: "2023 T1",
+        mcqDone: true,
+        mcqNumber: "1-25",
+        structureDone: true,
+        essayDone: true,
+      },
+    ]);
+
+    const wsUpdated = await repo.getAcademicWorkspace(user.id);
+    expect(wsUpdated.unitPaperEntries).toHaveLength(5);
+
+    // Past Papers: 5 completed parts out of (1 unit * 20 rows * 3 parts = 60) => Math.round(5/60 * 100) = 8%
+    expect(
+      calculateUnitsPaperProgress(
+        [unit1.id],
+        wsUpdated.unitPaperEntries,
+        "past_paper"
+      )
+    ).toBe(8);
+    // Term Papers: 9 completed parts out of (1 unit * 3 rows * 3 parts = 9) => 100%
+    expect(
+      calculateUnitsPaperProgress(
+        [unit1.id],
+        wsUpdated.unitPaperEntries,
+        "term_paper"
+      )
+    ).toBe(100);
+
+    const dash = await repo.getDashboardSnapshot(user.id);
+    const t1Summary = dash.terms.find((t) => t.id === term1.id)!;
+    const t2Summary = dash.terms.find((t) => t.id === term2.id)!;
+    expect(t1Summary.pastPaperProgressPercent).toBe(8);
+    expect(t1Summary.termPaperProgressPercent).toBe(100);
+    expect(t2Summary.pastPaperProgressPercent).toBe(0);
+    expect(t2Summary.termPaperProgressPercent).toBe(0);
+
+    // Deleting unit cleans up unit paper entries
+    await repo.deleteChapterUnit(user.id, unit1.id);
+    const wsAfterDelete = await repo.getAcademicWorkspace(user.id);
+    expect(wsAfterDelete.unitPaperEntries).toHaveLength(0);
   });
 });

@@ -64,6 +64,8 @@ import type {
   TermSubjectRecord,
   TimetableActivityType,
   TimetableSessionRecord,
+  UnitPaperEntryRecord,
+  UnitPaperType,
   UpdateProfileInput,
   UserProfile,
   UserSettingsRecord,
@@ -414,6 +416,36 @@ function mapChapterUnit(row: Record<string, unknown>): ChapterUnitRecord {
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
+}
+
+function mapUnitPaperEntry(row: Record<string, unknown>): UnitPaperEntryRecord {
+  return {
+    id: row.id as string,
+    unitId: row.unit_id as string,
+    paperType: row.paper_type as UnitPaperType,
+    rowIndex: Number(row.row_index),
+    paperYear: (row.paper_year as string) ?? "",
+    mcqDone: Boolean(row.mcq_done),
+    mcqNumber: (row.mcq_number as string) ?? "",
+    mcqNote: (row.mcq_note as string) ?? "",
+    structureDone: Boolean(row.structure_done),
+    essayDone: Boolean(row.essay_done),
+    notes: (row.notes as string) ?? "",
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
+}
+
+function isMissingUnitPaperTableError(err: {
+  code?: string;
+  message?: string;
+} | null): boolean {
+  if (!err) return false;
+  return (
+    err.code === "PGRST205" ||
+    err.code === "42P01" ||
+    /unit_paper_entries/i.test(err.message ?? "")
+  );
 }
 
 function mapChapter(row: Record<string, unknown>): ChapterRecord {
@@ -1297,6 +1329,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       { data: termRows },
       { data: tsRows },
       { data: catRows },
+      { data: unitRows },
+      { data: unitPaperRows },
       { data: chRows },
       { data: taskRows },
       { data: sessionRows },
@@ -1317,6 +1351,16 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         .from("chapter_practice_categories")
         .select("*")
         .eq("profile_id", profileId),
+      db
+        .from("chapter_units")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("sort_order", { ascending: true }),
+      db
+        .from("unit_paper_entries")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("row_index", { ascending: true }),
       db
         .from("chapters")
         .select("*")
@@ -1360,6 +1404,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       slug: r.slug,
       sortOrder: r.sort_order,
     }));
+    const chapterUnits = (unitRows ?? []).map(mapChapterUnit);
+    const unitPaperEntries = (unitPaperRows ?? []).map(mapUnitPaperEntry);
     const chapters = (chRows ?? []).map(mapChapter);
     const tasks = (taskRows ?? []).map(mapTask);
     const sessions = (sessionRows ?? []).map(mapStudySession);
@@ -1419,6 +1465,8 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       terms: termsRaw,
       subjects,
       termSubjects,
+      chapterUnits,
+      unitPaperEntries,
       chapters,
       categories,
       tasks,
@@ -1466,6 +1514,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       { data: tsRows, error: tsErr },
       { data: catRows, error: catErr },
       { data: unitRows, error: unitErr },
+      { data: unitPaperRows, error: unitPaperErr },
       { data: chRows, error: chErr },
       { data: taskRows, error: taskErr },
       { data: sessRows, error: sessErr },
@@ -1488,6 +1537,11 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         .eq("profile_id", profileId)
         .order("sort_order", { ascending: true }),
       db
+        .from("unit_paper_entries")
+        .select("*")
+        .eq("profile_id", profileId)
+        .order("row_index", { ascending: true }),
+      db
         .from("chapters")
         .select("*")
         .eq("profile_id", profileId)
@@ -1501,6 +1555,9 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
     if (tsErr) throw wrapSupabaseError(tsErr, "term_subjects");
     if (catErr) throw wrapSupabaseError(catErr, "chapter_practice_categories");
     if (unitErr) throw wrapSupabaseError(unitErr, "chapter_units");
+    if (unitPaperErr && !isMissingUnitPaperTableError(unitPaperErr)) {
+      throw wrapSupabaseError(unitPaperErr, "unit_paper_entries");
+    }
     if (chErr) throw wrapSupabaseError(chErr, "chapters");
     if (taskErr) throw wrapSupabaseError(taskErr, "tasks");
     if (sessErr) throw wrapSupabaseError(sessErr, "study_sessions");
@@ -1524,6 +1581,7 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
         sortOrder: r.sort_order,
       })),
       chapterUnits: (unitRows ?? []).map(mapChapterUnit),
+      unitPaperEntries: (unitPaperRows ?? []).map(mapUnitPaperEntry),
       chapters: (chRows ?? []).map(mapChapter),
       tasks: (taskRows ?? []).map(mapTask),
       studySessions: (sessRows ?? []).map(mapStudySession),
@@ -1783,6 +1841,91 @@ export class SupabaseStudyHubRepository implements StudyHubRepository {
       .eq("id", id)
       .eq("profile_id", profileId);
     if (error) throw wrapSupabaseError(error, "chapter_units delete");
+  }
+
+  async upsertUnitPaperEntries(
+    profileId: string,
+    entries: Array<{
+      unitId: string;
+      paperType: UnitPaperType;
+      rowIndex: number;
+      paperYear?: string;
+      mcqDone?: boolean;
+      mcqNumber?: string;
+      mcqNote?: string;
+      structureDone?: boolean;
+      essayDone?: boolean;
+      notes?: string;
+    }>
+  ): Promise<UnitPaperEntryRecord[]> {
+    await ensureProfileWorkspaceSeeded(profileId);
+    const valid = entries.filter(
+      (item) => item.unitId && item.rowIndex >= 1 && item.rowIndex <= 20
+    );
+    if (valid.length === 0) return [];
+    const db = getSupabaseAdminClient();
+
+    const unitIds = Array.from(new Set(valid.map((v) => v.unitId)));
+    const { data: existingRows, error: fetchErr } = await db
+      .from("unit_paper_entries")
+      .select("*")
+      .eq("profile_id", profileId)
+      .in("unit_id", unitIds);
+    if (fetchErr) {
+      if (isMissingUnitPaperTableError(fetchErr)) {
+        throw new Error(
+          "Your Supabase database needs Migration 006 (unit_paper_entries). Open Supabase SQL Editor and run supabase/migrations/006_unit_paper_tracker.sql."
+        );
+      }
+      throw wrapSupabaseError(fetchErr, "unit_paper_entries fetch");
+    }
+
+    const existingMap = new Map(
+      (existingRows ?? []).map((r) => [
+        `${r.unit_id}:${r.paper_type}:${r.row_index}`,
+        mapUnitPaperEntry(r),
+      ])
+    );
+
+    const rowsToUpsert = valid.map((item) => {
+      const prev = existingMap.get(
+        `${item.unitId}:${item.paperType}:${item.rowIndex}`
+      );
+      return {
+        profile_id: profileId,
+        unit_id: item.unitId,
+        paper_type: item.paperType,
+        row_index: item.rowIndex,
+        paper_year:
+          item.paperYear !== undefined
+            ? item.paperYear
+            : (prev?.paperYear ?? ""),
+        mcq_done:
+          item.mcqDone !== undefined ? item.mcqDone : (prev?.mcqDone ?? false),
+        mcq_number:
+          item.mcqNumber !== undefined
+            ? item.mcqNumber
+            : (prev?.mcqNumber ?? ""),
+        mcq_note:
+          item.mcqNote !== undefined ? item.mcqNote : (prev?.mcqNote ?? ""),
+        structure_done:
+          item.structureDone !== undefined
+            ? item.structureDone
+            : (prev?.structureDone ?? false),
+        essay_done:
+          item.essayDone !== undefined
+            ? item.essayDone
+            : (prev?.essayDone ?? false),
+        notes: item.notes !== undefined ? item.notes : (prev?.notes ?? ""),
+      };
+    });
+
+    const { data, error } = await db
+      .from("unit_paper_entries")
+      .upsert(rowsToUpsert, { onConflict: "unit_id,paper_type,row_index" })
+      .select("*");
+    if (error) throw wrapSupabaseError(error, "unit_paper_entries upsert");
+    return (data ?? []).map(mapUnitPaperEntry);
   }
 
   async createChapter(

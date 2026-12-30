@@ -30,6 +30,7 @@ import {
   TaskStatusBadge,
   TermStatusBadge,
 } from "@/components/shared/UI";
+import { UnitPaperTables } from "@/components/terms/UnitPaperTables";
 import {
   buildTermSummaries,
   calculateChapterProgress,
@@ -170,6 +171,8 @@ export function TermsWorkspaceView() {
         terms: workspace.terms,
         subjects: workspace.subjects,
         termSubjects: workspace.termSubjects,
+        chapterUnits: workspace.chapterUnits,
+        unitPaperEntries: workspace.unitPaperEntries ?? [],
         chapters: workspace.chapters,
         categories: workspace.practiceCategories,
         tasks: workspace.tasks,
@@ -1288,8 +1291,35 @@ export function TermsWorkspaceView() {
                   )}
                 </div>
 
-                <div className="mt-3">
-                  <ProgressBar value={term.progressPercent} showLabel />
+                <div className="mt-3 space-y-2">
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Term Done
+                    </div>
+                    <ProgressBar value={term.progressPercent} showLabel />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Past Papers (20 yrs/unit)
+                    </div>
+                    <ProgressBar
+                      value={term.pastPaperProgressPercent}
+                      colorHex="#8b5cf6"
+                      heightClass="h-1.5"
+                      showLabel
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[var(--text-muted)] mb-0.5">
+                      Term Papers (3 yrs/unit)
+                    </div>
+                    <ProgressBar
+                      value={term.termPaperProgressPercent}
+                      colorHex="#10b981"
+                      heightClass="h-1.5"
+                      showLabel
+                    />
+                  </div>
                 </div>
 
                 <div className="mt-4 grid grid-cols-4 gap-1 text-[11px]">
@@ -1357,9 +1387,21 @@ export function TermsWorkspaceView() {
               <div className="text-[11px] text-[var(--text-muted)]">
                 Term Progress
               </div>
-              <div className="mt-1.5">
+              <div className="mt-1.5 space-y-1.5">
                 <ProgressBar
                   value={activeTermSummary.progressPercent}
+                  showLabel
+                />
+                <ProgressBar
+                  value={activeTermSummary.pastPaperProgressPercent}
+                  colorHex="#8b5cf6"
+                  heightClass="h-1.5"
+                  showLabel
+                />
+                <ProgressBar
+                  value={activeTermSummary.termPaperProgressPercent}
+                  colorHex="#10b981"
+                  heightClass="h-1.5"
                   showLabel
                 />
               </div>
@@ -2025,6 +2067,30 @@ export function TermsWorkspaceView() {
                       ) : (
                         renderChapterGroupTable(unitParentChapters, unitPool)
                       )}
+
+                      <UnitPaperTables
+                        unitId={unit.id}
+                        unitName={unit.name}
+                        entries={workspace?.unitPaperEntries ?? []}
+                        onError={(msg) => setActionError(msg)}
+                        onEntriesSaved={(savedEntries) => {
+                          setWorkspace((prev) => {
+                            if (!prev) return prev;
+                            const next = [...(prev.unitPaperEntries ?? [])];
+                            for (const item of savedEntries) {
+                              const idx = next.findIndex(
+                                (p) =>
+                                  p.unitId === item.unitId &&
+                                  p.paperType === item.paperType &&
+                                  p.rowIndex === item.rowIndex
+                              );
+                              if (idx >= 0) next[idx] = item;
+                              else next.push(item);
+                            }
+                            return { ...prev, unitPaperEntries: next };
+                          });
+                        }}
+                      />
                     </div>
                   );
                 })}

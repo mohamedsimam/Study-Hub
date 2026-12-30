@@ -24,6 +24,8 @@ import type {
   TermSubjectRecord,
   TimetableActivityType,
   TimetableSessionRecord,
+  UnitPaperEntryRecord,
+  UnitPaperType,
   UpdateProfileInput,
   UserProfile,
   UserSettingsRecord,
@@ -35,6 +37,7 @@ export interface AcademicWorkspaceData {
   termSubjects: TermSubjectRecord[];
   practiceCategories: PracticeCategoryRecord[];
   chapterUnits: ChapterUnitRecord[];
+  unitPaperEntries: UnitPaperEntryRecord[];
   chapters: ChapterRecord[];
   tasks: TaskRecord[];
   studySessions: StudySessionRecord[];
@@ -132,6 +135,21 @@ export interface StudyHubRepository {
   ): Promise<ChapterUnitRecord>;
   reorderChapterUnits(profileId: string, orderedIds: string[]): Promise<void>;
   deleteChapterUnit(profileId: string, id: string): Promise<void>;
+  upsertUnitPaperEntries(
+    profileId: string,
+    entries: Array<{
+      unitId: string;
+      paperType: UnitPaperType;
+      rowIndex: number;
+      paperYear?: string;
+      mcqDone?: boolean;
+      mcqNumber?: string;
+      mcqNote?: string;
+      structureDone?: boolean;
+      essayDone?: boolean;
+      notes?: string;
+    }>
+  ): Promise<UnitPaperEntryRecord[]>;
 
   // Chapters & Subchapters
   createChapter(
